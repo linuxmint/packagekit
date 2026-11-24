@@ -36,9 +36,10 @@ GstMatcher::GstMatcher(gchar **values)
     // The search term from PackageKit daemon:
     // gstreamer0.10(urisource-foobar)
     // gstreamer0.10(decoder-audio/x-wma)(wmaversion=3)
-    const char *pkreg = "^gstreamer\\(0.10\\|1\\)\\(\\.0\\)\\?"
-                        "(\\(encoder\\|decoder\\|urisource\\|urisink\\|element\\)-\\([^)]\\+\\))"
-                        "\\((.*)\\)\\?";
+    const char *pkreg =
+        "^gstreamer\\(0.10\\|1\\)\\(\\.0\\)\\?"
+        "(\\(encoder\\|decoder\\|urisource\\|urisink\\|element\\)-\\([^)]\\+\\))"
+        "\\((.*)\\)\\?";
 
     regex_t pkre;
     if (regcomp(&pkre, pkreg, 0) != 0) {
@@ -51,7 +52,7 @@ GstMatcher::GstMatcher(gchar **values)
         value = values[i];
         regmatch_t matches[6];
         if (regexec(&pkre, value, 6, matches, 0) != REG_NOMATCH) {
-            Match values;
+            Match mvals;
             string version, type, data, opt;
             bool native = false;
 
@@ -86,7 +87,7 @@ GstMatcher::GstMatcher(gchar **values)
 
                     // Replace all ")(" with "," - convert from input to serialized caps format
                     while ((start_pos = opt.find(")(", start_pos)) != string::npos) {
-                        if (start_pos == opt.length()-2) {
+                        if (start_pos == opt.length() - 2) {
                             // Avoid trailing comma
                             opt.erase(start_pos, 2);
                             break;
@@ -122,14 +123,14 @@ GstMatcher::GstMatcher(gchar **values)
                 continue;
             }
 
-            values.version = version;
-            values.type    = type;
-            values.data    = data;
-            values.opt     = opt;
-            values.caps    = caps;
-            values.native  = native;
+            mvals.version = version;
+            mvals.type = type;
+            mvals.data = data;
+            mvals.opt = opt;
+            mvals.caps = caps;
+            mvals.native = native;
 
-            m_matches.push_back(values);
+            m_matches.push_back(mvals);
         } else {
             g_debug("gstmatcher: Did not match: %s", value);
         }
@@ -140,7 +141,7 @@ GstMatcher::GstMatcher(gchar **values)
 GstMatcher::~GstMatcher()
 {
     for (const Match &match : m_matches) {
-        gst_caps_unref(static_cast<GstCaps*>(match.caps));
+        gst_caps_unref(static_cast<GstCaps *>(match.caps));
     }
 }
 
@@ -151,7 +152,7 @@ bool GstMatcher::matches(string record, bool native)
         if (record.find(match.version) != string::npos) {
             size_t found;
             if (match.native && !native)
-                    continue;
+                continue;
             found = record.find(match.type);
             // Tries to find the type "Gstreamer-Uri-Sinks: "
             if (found != string::npos) {
@@ -166,7 +167,7 @@ bool GstMatcher::matches(string record, bool native)
                 }
 
                 // if the record is capable of intersect them we found the package
-                bool provides = gst_caps_can_intersect(static_cast<GstCaps*>(match.caps), caps);
+                bool provides = gst_caps_can_intersect(static_cast<GstCaps *>(match.caps), caps);
                 gst_caps_unref(caps);
 
                 if (provides) {

@@ -1,0 +1,30 @@
+From: Alessandro Astone <alessandro.astone@canonical.com>
+Date: Fri, 17 Jul 2026 12:25:16 +0200
+Subject: pkgcli: Skip blocked updates in full upgrade too
+
+The backend may return some blocked updates.
+Passing those ids to the UpdatePackages transaction will make it fail.
+
+We already handle this correctly in `pkgcli update`, since commit 35b203da.
+
+This patch addresses an issue caught when switching the APT backend to use the
+new 3.0 solver.
+
+Forwarded: https://github.com/PackageKit/PackageKit/pull/994
+---
+ client/pkgc-manage.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/client/pkgc-manage.c b/client/pkgc-manage.c
+index 86d5754..74df2f2 100644
+--- a/client/pkgc-manage.c
++++ b/client/pkgc-manage.c
+@@ -644,6 +644,8 @@ pkgc_upgrade (PkgcliContext *ctx, PkgcliCommand *cmd, gint argc, gchar **argv)
+ 		}
+ 
+ 		sack = pk_results_get_package_sack (results);
++		pk_package_sack_remove_by_filter (sack, &pkgc_update_system_filter_helper, NULL);
++
+ 		package_ids = pk_package_sack_get_ids (sack);
+ 
+ 		if (package_ids == NULL || g_strv_length (package_ids) == 0) {

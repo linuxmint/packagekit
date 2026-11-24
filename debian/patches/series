@@ -1,0 +1,6 @@
+policy.diff
+01_fix-meson.patch
+Do-not-allow-re-invoking-methods-on-non-new-txn.patch
+apt-Implement-allow_deps-in-RemovePackages-transaction.patch
+lp2148469-apt-use-solve-3.0.patch
+pkgcli-Skip-blocked-updates-in-full-upgrade-too.patch

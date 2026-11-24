@@ -1,0 +1,51 @@
+Set Debian PolKit policy for PackageKit
+Forwarded: not-needed
+Author: Matthias Klumpp <matthias@tenstral.net>
+Last-Update: 2012-08-14
+--- a/policy/org.freedesktop.packagekit.policy.in
++++ b/policy/org.freedesktop.packagekit.policy.in
+@@ -96,7 +96,7 @@
+     <defaults>
+       <allow_any>auth_admin</allow_any>
+       <allow_inactive>auth_admin</allow_inactive>
+-      <allow_active>auth_admin_keep</allow_active>
++      <allow_active>auth_admin</allow_active>
+     </defaults>
+     <annotate key="org.freedesktop.policykit.imply">org.freedesktop.packagekit.package-install</annotate>
+   </action>
+@@ -131,7 +131,7 @@
+     <defaults>
+       <allow_any>auth_admin</allow_any>
+       <allow_inactive>auth_admin</allow_inactive>
+-      <allow_active>yes</allow_active>
++      <allow_active>auth_admin_keep</allow_active>
+     </defaults>
+   </action>
+ 
+@@ -151,7 +151,7 @@
+     <defaults>
+       <allow_any>auth_admin</allow_any>
+       <allow_inactive>auth_admin</allow_inactive>
+-      <allow_active>auth_admin_keep</allow_active>
++      <allow_active>auth_admin</allow_active>
+     </defaults>
+     <annotate key="org.freedesktop.policykit.imply">org.freedesktop.packagekit.package-install</annotate>
+   </action>
+@@ -170,7 +170,7 @@
+     <defaults>
+       <allow_any>auth_admin</allow_any>
+       <allow_inactive>auth_admin</allow_inactive>
+-      <allow_active>yes</allow_active>
++      <allow_active>auth_admin_keep</allow_active>
+     </defaults>
+   </action>
+ 
+@@ -200,7 +200,7 @@
+     <icon_name>package-x-generic</icon_name>
+     <defaults>
+       <allow_any>auth_admin</allow_any>
+-      <allow_inactive>auth_admin</allow_inactive>
++      <allow_inactive>yes</allow_inactive>
+       <allow_active>yes</allow_active>
+     </defaults>
+   </action>

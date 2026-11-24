@@ -1,0 +1,34 @@
+Description: apt: use solve 3.0
+
+Switch to the APT solver 3.0 since it is not the default solver
+for APT cli. This allows to have a consistent behavior with the
+APT cli but also fix some weird behavior while handling virtual
+packages provided by multiple packages that makes packagekit
+drop some Recommends from being installed.
+
+Forwarded: https://github.com/PackageKit/PackageKit/pull/983
+Bug-Ubuntu: https://bugs.launchpad.net/ubuntu/+bug/2148469
+
+---
+ backends/apt/pk-backend-apt.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/backends/apt/pk-backend-apt.cpp b/backends/apt/pk-backend-apt.cpp
+index b1f6c382..356fb219 100644
+--- a/backends/apt/pk-backend-apt.cpp
++++ b/backends/apt/pk-backend-apt.cpp
+@@ -84,6 +84,11 @@ void pk_backend_initialize(GKeyFile *conf, PkBackend *backend)
+     if (!pkgInitSystem(*_config, _system)) {
+         g_debug("ERROR initializing backend system");
+     }
++
++    // Use the solver 3.0
++    if (APT_PKG_ABI >= 700) {
++        _config->Set("APT::Solver", "3.0");
++    }
+ }
+ 
+ void pk_backend_destroy(PkBackend *backend)
+-- 
+2.43.0
+

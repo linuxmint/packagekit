@@ -1,11 +1,30 @@
-packagekit (1.2.8+mint3) wilma; urgency=medium
+packagekit (1.3.4-3ubuntu1.2) resolute; urgency=medium
 
-  [ Clement Lefebvre ]
-  * Rebase to include patch for CVE-2026-41651
+  [ Hector Cao ]
+  * d/p/lp2148469-apt-use-solve-3.0.patch: use apt solver 3.0
+    (LP: #2148469)
 
- -- Clement Lefebvre <root@linuxmint.com>  Fri, 01 May 2026 15:36:28 +0100
+  [ Alessandro Astone ]
+  * d/p/pkgcli-Skip-blocked-updates-in-full-upgrade-too.patch.
+    Fix `pkgcli upgrade` command after switching to apt solver 3.0, which would
+    fail if some update was held back.
 
-packagekit (1.2.8-2ubuntu1.5) noble-security; urgency=medium
+ -- Alessandro Astone <alessandro.astone@canonical.com>  Mon, 20 Jul 2026 13:28:13 +0200
+
+packagekit (1.3.4-3ubuntu1.1) resolute; urgency=medium
+
+  * d/p: Honour allow_deps=false when removing packages.
+    The PackageKit API allows restricting a RemovePackages transaction to
+    prevent removing any dependent packages, but the APT backend was not
+    honouring it.
+    This could have lead to the accidental removal of system packages when
+    trying to uninstall applications from simple PackageKit frontends.
+    (LP: #2148474)
+
+
+ -- Alessandro Astone <alessandro.astone@canonical.com>  Tue, 09 Jun 2026 11:47:30 +0200
+
+packagekit (1.3.4-3ubuntu1) resolute-security; urgency=medium
 
   * SECURITY UPDATE: TOCTOU Race on Transaction Flags (LP: #2148512)
     - debian/patches/Do-not-allow-re-invoking-methods-on-non-new-txn.patch:
@@ -13,63 +32,92 @@ packagekit (1.2.8-2ubuntu1.5) noble-security; urgency=medium
       src/pk-transaction.c.
     - CVE number pending
 
- -- Marc Deslauriers <marc.deslauriers@ubuntu.com>  Mon, 20 Apr 2026 08:20:57 -0400
+ -- Marc Deslauriers <marc.deslauriers@ubuntu.com>  Mon, 20 Apr 2026 07:22:37 -0400
 
-packagekit (1.2.8-2ubuntu1.4) noble; urgency=medium
+packagekit (1.3.4-3) unstable; urgency=medium
 
-  * d/p/apt-Handle-gstreamer-64bit-suffix-on-any-architecture.patch:
-    Fix matching GStreamer capabilities on ARM64 and other architectures
-    (LP: #2060730)
+  * Team upload
 
- -- Alessandro Astone <alessandro.astone@canonical.com>  Thu, 09 Oct 2025 11:00:52 +0200
+  [ Matthias Klumpp ]
+  * Stop recommending removed packagekit-tools package (Closes: #1126735)
+    (LP: #2139443)
 
-packagekit (1.2.8-2ubuntu1.3) noble; urgency=medium
+  [ Jeremy Bícha ]
+  * Bump Standards Version to 4.7.3
 
-  * d/p/apt-Fix-matching-gstreamer-pkgs-where-the-only-modifier-i.patch:
-    Fix matching GStreamer capabilities, which would find no results in some
-    specific but common edge-cases (LP: #2060730).
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Sun, 01 Feb 2026 14:22:02 -0500
 
- -- Alessandro Astone <alessandro.astone@canonical.com>  Tue, 01 Jul 2025 11:00:56 +0200
+packagekit (1.3.4-1) unstable; urgency=medium
 
-packagekit (1.2.8-2ubuntu1.2) noble; urgency=medium
+  * New upstream version: 1.3.4
+  * Drop packagekit-tools package
+    - The pkcon/pkmon tools are obsolete, and the replacement `pkgcli` tool
+      is available in the main package. The old split into a separate -tools
+      package was for historical reasons only.
+    - Nothing in Debian uses pkcon, and there is plenty of time to adjust any
+      scripts while this change sits in unstable/testing. But if there is a
+      huge, justifiable need to reintroduce pkcon, we can add the -tools
+      package back (please file a bug in that case). The `pkgcli` utility
+      should be an adequate replacement for both pkcon & pkmon.
+  * Update symbols file
 
-  * Backport patch to make PackageKit uninstallable from graphical software centers
-    (LP: #2066183)
+ -- Matthias Klumpp <mak@debian.org>  Wed, 28 Jan 2026 21:28:30 +0100
 
- -- Alessandro Astone <alessandro.astone@canonical.com>  Wed, 08 Jan 2025 17:35:09 +0100
+packagekit (1.3.3-1) unstable; urgency=medium
 
-packagekit (1.2.8-2ubuntu1.1) noble; urgency=medium
+  * New upstream version: 1.3.3
+  * Install GIR typelib to the correct location (Closes: #1118515)
+  * Install pkgctl, a new experimental command-line interface to
+    PackageKit, so it can receive some testing
+  * Update symbols file
+  * d/control: Drop Rules-Requires-Root (no longer needed)
 
-  * No-change rebuild to fix unintended dependency on apt which was in
-    noble-proposed back then, and caused packagekit to become uninstallable on
-    armhf (LP: #2091714)
+ -- Matthias Klumpp <mak@debian.org>  Mon, 24 Nov 2025 20:29:26 +0100
 
- -- Andreas Hasenack <andreas@canonical.com>  Fri, 13 Dec 2024 14:07:28 -0300
+packagekit (1.3.2-1) unstable; urgency=medium
 
-packagekit (1.2.8-2ubuntu1) noble; urgency=medium
+  * New upstream version: 1.3.2
 
+ -- Matthias Klumpp <mak@debian.org>  Thu, 02 Oct 2025 22:06:52 +0200
+
+packagekit (1.3.1-1) unstable; urgency=medium
+
+  [ Matthias Klumpp ]
+  * New upstream version: 1.3.1
+    - Implement enable/disable support for deb822-style repo sources
+    - Harmonize repo-ids between deb822 and legacy sources
+    - Use 'pk_backend_job_details_full()' so download size is
+      reported properly (Closes: #1026076)
+  * Drop patches: Applied upstream
+  * Drop build-dependency on gobject-introspection-bin (Closes: #1094624)
+
+  [ Michael Biebl ]
+  * Drop obsolete pkla configuration file (Closes: #1093073)
+
+ -- Matthias Klumpp <mak@debian.org>  Tue, 22 Apr 2025 22:18:16 +0200
+
+packagekit (1.3.0-3) unstable; urgency=medium
+
+  * Adjust for libapt-pkg7.0 API
+
+ -- Julian Andres Klode <jak@debian.org>  Mon, 17 Feb 2025 10:35:40 +0100
+
+packagekit (1.3.0-2) unstable; urgency=medium
+
+  * Team upload
+  * Backport patch to fix pkcon crashing in transactions with user prompt
+    (LP: #2086771)
   * Backport patch to fix showing the GTK debconf helper on Wayland
     (LP: #2086773)
 
- -- Alessandro Astone <alessandro.astone@canonical.com>  Mon, 11 Nov 2024 16:36:25 +0100
+ -- Alessandro Astone <alessandro.astone@canonical.com>  Fri, 08 Nov 2024 15:56:31 -0500
 
-packagekit (1.2.8-2build3) noble; urgency=medium
+packagekit (1.3.0-1) unstable; urgency=medium
 
-  * No-change rebuild for CVE-2024-3094
+  * New upstream version: 1.3.0
+  * Drop all patches: Applied upstream
 
- -- Steve Langasek <steve.langasek@ubuntu.com>  Sun, 31 Mar 2024 08:13:09 +0000
-
-packagekit (1.2.8-2build2) noble; urgency=medium
-
-  * No-change rebuild against libglib2.0-0t64
-
- -- Steve Langasek <steve.langasek@ubuntu.com>  Mon, 11 Mar 2024 23:26:24 +0000
-
-packagekit (1.2.8-2build1) noble; urgency=medium
-
-  * No-change rebuild against libapt-pkg6.0t64
-
- -- Steve Langasek <steve.langasek@ubuntu.com>  Wed, 28 Feb 2024 19:21:56 +0000
+ -- Matthias Klumpp <mak@debian.org>  Sun, 16 Jun 2024 17:40:52 +0200
 
 packagekit (1.2.8-2) unstable; urgency=medium
 

@@ -59,14 +59,19 @@
 
 using namespace APT;
 
-#define RAMFS_MAGIC     0x858458f6
+#define RAMFS_MAGIC 0x858458f6
 
-AptJob::AptJob(PkBackendJob *job) :
-    m_cache(nullptr),
-    m_job(job),
-    m_cancel(false),
-    m_lastSubProgress(0),
-    m_terminalTimeout(120)
+AptJob::AptJob(PkBackendJob *job)
+    : m_cache(nullptr),
+      m_job(job),
+      m_cancel(false),
+      m_isMultiArch(false),
+      m_lastTermAction(0),
+      m_lastSubProgress(0),
+      m_startCounting(false),
+      m_interactive(false),
+      m_terminalTimeout(120),
+      m_child_pid(0)
 {
     const gchar *http_proxy;
     const gchar *ftp_proxy;
@@ -76,14 +81,14 @@ AptJob::AptJob(PkBackendJob *job) :
 
     // set http proxy
     http_proxy = pk_backend_job_get_proxy_http(m_job);
-    if (http_proxy != NULL) {
+    if (http_proxy != nullptr) {
         g_autofree gchar *uri = pk_backend_convert_uri(http_proxy);
         g_setenv("http_proxy", uri, TRUE);
     }
 
     // set ftp proxy
     ftp_proxy = pk_backend_job_get_proxy_ftp(m_job);
-    if (ftp_proxy != NULL) {
+    if (ftp_proxy != nullptr) {
         g_autofree gchar *uri = pk_backend_convert_uri(ftp_proxy);
         g_setenv("ftp_proxy", uri, TRUE);
     }
@@ -109,7 +114,6 @@ bool AptJob::init(gchar **localDebs)
     case PK_ROLE_ENUM_INSTALL_PACKAGES:
     case PK_ROLE_ENUM_INSTALL_FILES:
     case PK_ROLE_ENUM_REMOVE_PACKAGES:
-    case PK_ROLE_ENUM_PURGE_PACKAGES:
     case PK_ROLE_ENUM_UPDATE_PACKAGES:
         withLock = true;
         break;
@@ -137,9 +141,8 @@ bool AptJob::init(gchar **localDebs)
         if (pk_bitfield_contain(flags, PK_TRANSACTION_FLAG_ENUM_ONLY_TRUSTED)) {
             // We are NOT simulating and have untrusted packages
             // fail the transaction.
-            pk_backend_job_error_code(m_job,
-                                  PK_ERROR_ENUM_CANNOT_INSTALL_REPO_UNSIGNED,
-                                  "Local packages cannot be authenticated");
+            pk_backend_job_error_code(
+                m_job, PK_ERROR_ENUM_CANNOT_INSTALL_REPO_UNSIGNED, "Local packages cannot be authenticated");
             return false;
         }
 
@@ -147,21 +150,31 @@ bool AptJob::init(gchar **localDebs)
             markFileForInstall(localDebs[i]);
     }
 
-    int timeout = 10;
-    // TODO test this
-    while (m_cache->Open(withLock) == false) {
-        if (withLock == false || (timeout <= 0)) {
-            show_errors(m_job, PK_ERROR_ENUM_CANNOT_GET_LOCK);
+
+    if (!m_cache->Open(withLock)) {
+        if (!withLock) {
+            show_errors(m_job, PK_ERROR_ENUM_TRANSACTION_ERROR);
             return false;
-        } else {
-            _error->Discard();
-            pk_backend_job_set_status(m_job, PK_STATUS_ENUM_WAITING_FOR_LOCK);
-            sleep(1);
-            timeout--;
         }
 
-        // Close the cache if we are going to try again
-        m_cache->Close();
+        // wait a bit for the lock to become available
+        int timeout = 60;
+        while (!m_cache->Open(withLock)) {
+            pk_backend_job_set_percentage (m_job, PK_BACKEND_PERCENTAGE_INVALID);
+        pk_backend_job_set_status(m_job, PK_STATUS_ENUM_WAITING_FOR_LOCK);
+
+            if (timeout <= 0) {
+                show_errors(m_job, PK_ERROR_ENUM_CANNOT_GET_LOCK);
+                return false;
+            } else {
+                _error->Discard();
+                timeout--;
+                sleep(1);
+            }
+
+            // Close the cache if we are going to try again
+            m_cache->Close();
+        }
     }
 
     m_interactive = pk_backend_job_get_interactive(m_job);
@@ -186,7 +199,7 @@ bool AptJob::init(gchar **localDebs)
 void AptJob::setEnvLocaleFromJob()
 {
     const gchar *locale = pk_backend_job_get_locale(m_job);
-    if (locale == NULL)
+    if (locale == nullptr)
         return;
 
     // set daemon locale
@@ -197,20 +210,18 @@ void AptJob::setEnvLocaleFromJob()
     g_setenv("LANGUAGE", locale, TRUE);
 }
 
-bool AptJob::dpkgHasForceConfFileSet() {
+bool AptJob::dpkgHasForceConfFileSet()
+{
     std::vector<std::string> dpkg_options = _config->FindVector("Dpkg::Options");
 
-    bool is_set = false;
     const std::string forced_options[]{"--force-confdef", "--force-confold", "--force-confnew"};
 
-    for (auto setting : forced_options) {
-        if (std::find(dpkg_options.begin(), dpkg_options.end(), setting) != dpkg_options.end()) {
-            is_set = true;
-            break;
-        }
+    for (const auto &setting : forced_options) {
+        if (std::find(dpkg_options.begin(), dpkg_options.end(), setting) != dpkg_options.end())
+            return true;
     }
 
-    return is_set;
+    return false;
 }
 
 void AptJob::cancel()
@@ -246,22 +257,20 @@ bool AptJob::matchPackage(const pkgCache::VerIterator &ver, PkBitfield filters)
             installed = true;
 
         // if we are on multiarch check also the arch filter
-        if (m_isMultiArch && pk_bitfield_contain(filters, PK_FILTER_ENUM_ARCH)/* && !installed*/) {
+        if (m_isMultiArch && pk_bitfield_contain(filters, PK_FILTER_ENUM_ARCH) /* && !installed*/) {
             // don't emit the package if it does not match
             // the native architecture
-            if (strcmp(ver.Arch(), "all") != 0 &&
-                    strcmp(ver.Arch(), _config->Find("APT::Architecture").c_str()) != 0) {
+            if (strcmp(ver.Arch(), "all") != 0 && strcmp(ver.Arch(), _config->Find("APT::Architecture").c_str()) != 0) {
                 return false;
             }
         }
 
-        std::string str = ver.Section() == NULL ? "" : ver.Section();
+        std::string str = ver.Section() == nullptr ? "" : ver.Section();
         std::string section, component;
 
-        size_t found;
-        found = str.find_last_of("/");
+        size_t found = str.find_last_of('/');
         section = str.substr(found + 1);
-        if(found == str.npos) {
+        if (found == std::string::npos) {
             component = "main";
         } else {
             component = str.substr(0, found);
@@ -273,48 +282,36 @@ bool AptJob::matchPackage(const pkgCache::VerIterator &ver, PkBitfield filters)
             return false;
 
         if (pk_bitfield_contain(filters, PK_FILTER_ENUM_DEVELOPMENT)) {
-            // if ver.end() means unknow
-            // strcmp will be true when it's different than devel
             std::string pkgName = pkg.Name();
-            if (!ends_with(pkgName, "-dev") &&
-                    !ends_with(pkgName, "-dbg") &&
-                    section.compare("devel") &&
-                    section.compare("libdevel")) {
+            if (!ends_with(pkgName, "-dev") && !ends_with(pkgName, "-dbg") && !ends_with(pkgName, "-dbgsym")
+                && section != "devel" && section != "libdevel") {
                 return false;
             }
         } else if (pk_bitfield_contain(filters, PK_FILTER_ENUM_NOT_DEVELOPMENT)) {
             std::string pkgName = pkg.Name();
-            if (ends_with(pkgName, "-dev") ||
-                    ends_with(pkgName, "-dbg") ||
-                    !section.compare("devel") ||
-                    !section.compare("libdevel")) {
+            if (ends_with(pkgName, "-dev") || ends_with(pkgName, "-dbg") || ends_with(pkgName, "-dbgsym")
+                || section == "devel" || section == "libdevel") {
                 return false;
             }
         }
 
         if (pk_bitfield_contain(filters, PK_FILTER_ENUM_GUI)) {
-            // if ver.end() means unknow
-            // strcmp will be true when it's different than x11
-            if (section.compare("x11") && section.compare("gnome") &&
-                    section.compare("kde") && section.compare("graphics")) {
+            if (section != "x11" && section != "gnome" && section != "kde" && section != "graphics") {
                 return false;
             }
         } else if (pk_bitfield_contain(filters, PK_FILTER_ENUM_NOT_GUI)) {
-            if (!section.compare("x11") || !section.compare("gnome") ||
-                    !section.compare("kde") || !section.compare("graphics")) {
+            if (section == "x11" || section == "gnome" || section == "kde" || section == "graphics") {
                 return false;
             }
         }
 
         if (pk_bitfield_contain(filters, PK_FILTER_ENUM_FREE)) {
-            if (component.compare("main") != 0 &&
-                    component.compare("universe") != 0) {
+            if (component != "main" && component != "universe") {
                 // Must be in main and universe to be free
                 return false;
             }
         } else if (pk_bitfield_contain(filters, PK_FILTER_ENUM_NOT_FREE)) {
-            if (component.compare("main") == 0 ||
-                    component.compare("universe") == 0) {
+            if (component == "main" || component == "universe") {
                 // Must not be in main or universe to be free
                 return false;
             }
@@ -386,7 +383,7 @@ PkgList AptJob::filterPackages(const PkgList &packages, PkBitfield filters)
         pkgProblemResolver Fix(*m_cache);
         {
             pkgDepCache::ActionGroup group(*m_cache);
-            for (auto autoInst : { true, false }) {
+            for (auto autoInst : {true, false}) {
                 for (const PkgInfo &pki : ret) {
                     if (m_cancel)
                         break;
@@ -405,16 +402,16 @@ PkgList AptJob::filterPackages(const PkgList &packages, PkBitfield filters)
         }
 
         // Create the package manager and prepare to download
-        std::unique_ptr<pkgPackageManager> PM (_system->CreatePM(*m_cache));
-        if (!PM->GetArchives(&fetcher, m_cache->GetSourceList(), m_cache->GetPkgRecords()) ||
-                _error->PendingError() == true) {
+        std::unique_ptr<pkgPackageManager> PM(_system->CreatePM(*m_cache));
+        if (!PM->GetArchives(&fetcher, m_cache->GetSourceList(), m_cache->GetPkgRecords())
+            || _error->PendingError() == true) {
             return downloaded;
         }
 
         for (const PkgInfo &info : ret) {
             bool found = false;
             for (pkgAcquire::ItemIterator it = fetcher.ItemsBegin(); it < fetcher.ItemsEnd(); ++it) {
-                pkgAcqArchiveSane *archive = static_cast<pkgAcqArchiveSane*>(dynamic_cast<pkgAcqArchive*>(*it));
+                pkgAcqArchiveSane *archive = static_cast<pkgAcqArchiveSane *>(dynamic_cast<pkgAcqArchive *>(*it));
                 if (archive == nullptr) {
                     continue;
                 }
@@ -438,8 +435,7 @@ PkgList AptJob::filterPackages(const PkgList &packages, PkBitfield filters)
 PkInfoEnum AptJob::packageStateFromVer(const pkgCache::VerIterator &ver) const
 {
     const pkgCache::PkgIterator &pkg = ver.ParentPkg();
-    if (pkg->CurrentState == pkgCache::State::Installed &&
-            pkg.CurrentVer() == ver) {
+    if (pkg->CurrentState == pkgCache::State::Installed && pkg.CurrentVer() == ver) {
         return PK_INFO_ENUM_INSTALLED;
     } else {
         return PK_INFO_ENUM_AVAILABLE;
@@ -453,10 +449,7 @@ void AptJob::emitPackage(const pkgCache::VerIterator &ver, PkInfoEnum state)
         state = packageStateFromVer(ver);
 
     g_autofree gchar *package_id = m_cache->buildPackageId(ver);
-    pk_backend_job_package(m_job,
-                           state,
-                           package_id,
-                           m_cache->getShortDescription(ver).c_str());
+    pk_backend_job_package(m_job, state, package_id, m_cache->getShortDescription(ver).c_str());
 }
 
 void AptJob::emitPackageProgress(const pkgCache::VerIterator &ver, PkStatusEnum status, uint percentage)
@@ -465,28 +458,31 @@ void AptJob::emitPackageProgress(const pkgCache::VerIterator &ver, PkStatusEnum 
     pk_backend_job_set_item_progress(m_job, package_id, status, percentage);
 }
 
-void AptJob::stagePackageForEmit(GPtrArray *array, const pkgCache::VerIterator &ver, PkInfoEnum state, PkInfoEnum updateSeverity) const
+void AptJob::stagePackageForEmit(
+    GPtrArray *array,
+    const pkgCache::VerIterator &ver,
+    PkInfoEnum state,
+    PkInfoEnum updateSeverity) const
 {
-    g_autoptr(PkPackage) pk_package = pk_package_new ();
+    g_autoptr(PkPackage) pk_package = pk_package_new();
     g_autofree gchar *package_id = m_cache->buildPackageId(ver);
     g_autoptr(GError) local_error = NULL;
 
-    if (!pk_package_set_id (pk_package, package_id, &local_error)) {
-        g_warning ("package_id %s invalid and cannot be processed: %s",
-               package_id, local_error->message);
+    if (!pk_package_set_id(pk_package, package_id, &local_error)) {
+        g_warning("package_id %s invalid and cannot be processed: %s", package_id, local_error->message);
         return;
     }
 
     // get state from the cache if it was not set explicitly
     if (state == PK_INFO_ENUM_UNKNOWN)
         state = packageStateFromVer(ver);
-    pk_package_set_info (pk_package, state);
+    pk_package_set_info(pk_package, state);
 
     if (updateSeverity != PK_INFO_ENUM_UNKNOWN)
-        pk_package_set_update_severity (pk_package, updateSeverity);
+        pk_package_set_update_severity(pk_package, updateSeverity);
 
-    pk_package_set_summary (pk_package, m_cache->getShortDescription(ver).c_str());
-    g_ptr_array_add (array, g_steal_pointer (&pk_package));
+    pk_package_set_summary(pk_package, m_cache->getShortDescription(ver).c_str());
+    g_ptr_array_add(array, g_steal_pointer(&pk_package));
 }
 
 void AptJob::emitPackages(PkgList &output, PkBitfield filters, PkInfoEnum state, bool multiversion)
@@ -501,7 +497,7 @@ void AptJob::emitPackages(PkgList &output, PkBitfield filters, PkInfoEnum state,
     output = filterPackages(output, filters);
 
     // create array of PK package data to emit
-    g_autoptr(GPtrArray) pkgArray = g_ptr_array_new_full (output.size(), (GDestroyNotify) g_object_unref);
+    g_autoptr(GPtrArray) pkgArray = g_ptr_array_new_full(output.size(), (GDestroyNotify)g_object_unref);
 
     for (const PkgInfo &info : output) {
         if (m_cancel)
@@ -553,7 +549,7 @@ void AptJob::emitUpdates(PkgList &output, PkBitfield filters)
     output = filterPackages(output, filters);
 
     // create array of PK package data to emit
-    g_autoptr(GPtrArray) pkgArray = g_ptr_array_new_full (output.size(), (GDestroyNotify) g_object_unref);
+    g_autoptr(GPtrArray) pkgArray = g_ptr_array_new_full(output.size(), (GDestroyNotify)g_object_unref);
 
     for (const PkgInfo &pkgInfo : output) {
         if (m_cancel)
@@ -564,25 +560,20 @@ void AptJob::emitUpdates(PkgList &output, PkBitfield filters)
 
         // let find what kind of upgrade this is
         pkgCache::VerFileIterator vf = pkgInfo.ver.FileList();
-        std::string origin  = vf.File().Origin() == NULL ? "" : vf.File().Origin();
+        std::string origin = vf.File().Origin() == NULL ? "" : vf.File().Origin();
         std::string archive = vf.File().Archive() == NULL ? "" : vf.File().Archive();
-        std::string label   = vf.File().Label() == NULL ? "" : vf.File().Label();
+        std::string label = vf.File().Label() == NULL ? "" : vf.File().Label();
 
-        if (origin.compare("Debian") == 0 ||
-            origin.compare("Ubuntu") == 0) {
-            if (ends_with(archive, "-security") ||
-                    label.compare("Debian-Security") == 0) {
-                state = PK_INFO_ENUM_SECURITY;
-            } else if (ends_with(archive, "-backports")) {
-                state = PK_INFO_ENUM_ENHANCEMENT;
-            } else if (ends_with(archive, "-proposed-updates") || ends_with(archive, "-updates-proposed")) {
-                state = PK_INFO_ENUM_LOW;
-            } else if (ends_with(archive, "-updates")) {
-                state = PK_INFO_ENUM_BUGFIX;
-            }
-        } else if (origin.compare("Backports.org archive") == 0 ||
-                   ends_with(origin, "-backports")) {
+        if (origin.compare("Backports.org archive") == 0 || ends_with(origin, "-backports")) {
             state = PK_INFO_ENUM_ENHANCEMENT;
+        } else if (ends_with(archive, "-security") || label.compare("Debian-Security") == 0) {
+            state = PK_INFO_ENUM_SECURITY;
+        } else if (ends_with(archive, "-backports")) {
+            state = PK_INFO_ENUM_ENHANCEMENT;
+        } else if (ends_with(archive, "-proposed-updates") || ends_with(archive, "-updates-proposed")) {
+            state = PK_INFO_ENUM_LOW;
+        } else if (ends_with(archive, "-updates")) {
+            state = PK_INFO_ENUM_BUGFIX;
         }
 
         // NOTE: Frontends expect us to pass the update urgency as both its state *and* actual urgency value here.
@@ -615,7 +606,7 @@ void AptJob::providesCodec(PkgList &output, gchar **values)
 
         // Ignore debug packages - these aren't interesting as codec providers,
         // but they do have apt GStreamer-* metadata.
-        if (ends_with (pkg.Name(), "-dbg") || ends_with (pkg.Name(), "-dbgsym")) {
+        if (ends_with(pkg.Name(), "-dbg") || ends_with(pkg.Name(), "-dbgsym")) {
             continue;
         }
 
@@ -630,8 +621,7 @@ void AptJob::providesCodec(PkgList &output, gchar **values)
         }
 
         arch = string(ver.Arch());
-        bool native = arch == "all" ||
-                      arch == m_cache->GetPkgCache()->NativeArch();
+        bool native = arch == "all" || arch == m_cache->GetPkgCache()->NativeArch();
 
         pkgCache::VerFileIterator vf = ver.FileList();
         pkgRecords::Parser &rec = m_cache->GetPkgRecords()->Lookup(vf);
@@ -663,7 +653,7 @@ void AptJob::providesLibrary(PkgList &output, gchar **values)
     const char *libreg_str = "^\\(lib.*\\)\\.so\\.[0-9]*";
     g_debug("RegStr: %s", libreg_str);
     regex_t libreg;
-    if(regcomp(&libreg, libreg_str, 0) != 0) {
+    if (regcomp(&libreg, libreg_str, 0) != 0) {
         g_debug("Error compiling regular expression to match libraries.");
         return;
     }
@@ -676,17 +666,17 @@ void AptJob::providesLibrary(PkgList &output, gchar **values)
             string libPkgName = string(value, matches[1].rm_so, matches[1].rm_eo - matches[1].rm_so);
 
             string strvalue = string(value);
-            ssize_t pos = strvalue.find (".so.");
-            if ((pos > 0) && ((size_t) pos != string::npos)) {
+            ssize_t pos = strvalue.find(".so.");
+            if ((pos > 0) && ((size_t)pos != string::npos)) {
                 // If last char is a number, add a "-" (to be policy-compliant)
-                if (g_ascii_isdigit (libPkgName.at (libPkgName.length () - 1))) {
-                    libPkgName.append ("-");
+                if (g_ascii_isdigit(libPkgName.at(libPkgName.length() - 1))) {
+                    libPkgName.append("-");
                 }
 
-                libPkgName.append (strvalue.substr (pos + 4));
+                libPkgName.append(strvalue.substr(pos + 4));
             }
 
-            g_debug ("pkg-name: %s", libPkgName.c_str ());
+            g_debug("pkg-name: %s", libPkgName.c_str());
 
             for (pkgCache::PkgIterator pkg = m_cache->GetPkgCache()->PkgBegin(); !pkg.end(); ++pkg) {
                 // Ignore packages that exist only due to dependencies.
@@ -706,7 +696,7 @@ void AptJob::providesLibrary(PkgList &output, gchar **values)
                 // Make everything lower-case
                 std::transform(libPkgName.begin(), libPkgName.end(), libPkgName.begin(), ::tolower);
 
-                if (g_strcmp0 (pkg.Name (), libPkgName.c_str ()) == 0) {
+                if (g_strcmp0(pkg.Name(), libPkgName.c_str()) == 0) {
                     output.append(ver);
                 }
             }
@@ -717,17 +707,19 @@ void AptJob::providesLibrary(PkgList &output, gchar **values)
 }
 
 // Mostly copied from pkgAcqArchive.
-bool AptJob::getArchive(pkgAcquire *Owner,
-                         const pkgCache::VerIterator &Version,
-                         std::string directory,
-                         std::string &StoreFilename)
+bool AptJob::getArchive(
+    pkgAcquire *Owner,
+    const pkgCache::VerIterator &Version,
+    std::string directory,
+    std::string &StoreFilename)
 {
-    pkgCache::VerFileIterator Vf=Version.FileList();
+    pkgCache::VerFileIterator Vf = Version.FileList();
 
     if (Version.Arch() == 0) {
-        return _error->Error("I wasn't able to locate a file for the %s package. "
-                             "This might mean you need to manually fix this package. (due to missing arch)",
-                             Version.ParentPkg().Name());
+        return _error->Error(
+            "I wasn't able to locate a file for the %s package. "
+            "This might mean you need to manually fix this package. (due to missing arch)",
+            Version.ParentPkg().Name());
     }
 
     /* We need to find a filename to determine the extension. We make the
@@ -750,10 +742,8 @@ bool AptJob::getArchive(pkgAcquire *Owner,
         }
 
         // Generate the final file name as: package_version_arch.foo
-        StoreFilename = QuoteString(Version.ParentPkg().Name(),"_:") + '_' +
-                QuoteString(Version.VerStr(),"_:") + '_' +
-                QuoteString(Version.Arch(),"_:.") +
-                "." + flExtension(Parse.FileName());
+        StoreFilename = QuoteString(Version.ParentPkg().Name(), "_:") + '_' + QuoteString(Version.VerStr(), "_:") + '_'
+                        + QuoteString(Version.Arch(), "_:.") + "." + std::string{flExtension(Parse.FileName())};
     }
 
     for (; Vf.end() == false; Vf++) {
@@ -764,7 +754,7 @@ bool AptJob::getArchive(pkgAcquire *Owner,
 
         // Try to cross match against the source list
         pkgIndexFile *Index;
-        if (m_cache->GetSourceList()->FindIndex(Vf.File(),Index) == false) {
+        if (m_cache->GetSourceList()->FindIndex(Vf.File(), Index) == false) {
             continue;
         }
 
@@ -777,22 +767,24 @@ bool AptJob::getArchive(pkgAcquire *Owner,
         const string PkgFile = Parse.FileName();
         const HashStringList hashes = Parse.Hashes();
         if (PkgFile.empty() == true) {
-            return _error->Error("The package index files are corrupted. No Filename: "
-                                 "field for package %s.",
-                                 Version.ParentPkg().Name());
+            return _error->Error(
+                "The package index files are corrupted. No Filename: "
+                "field for package %s.",
+                Version.ParentPkg().Name());
         }
 
-        string DestFile = directory + "/" + flNotDir(StoreFilename);
+        string DestFile = directory + "/" + std::string{flNotDir(StoreFilename)};
 
         // Create the item
-        new pkgAcqFile(Owner,
-                       Index->ArchiveURI(PkgFile),
-                       hashes,
-                       Version->Size,
-                       Index->ArchiveInfo(Version),
-                       Version.ParentPkg().Name(),
-                       "",
-                       DestFile);
+        new pkgAcqFile(
+            Owner,
+            Index->ArchiveURI(PkgFile),
+            hashes,
+            Version->Size,
+            Index->ArchiveInfo(Version),
+            Version.ParentPkg().Name(),
+            "",
+            DestFile);
 
         Vf++;
         return true;
@@ -800,7 +792,7 @@ bool AptJob::getArchive(pkgAcquire *Owner,
     return false;
 }
 
-AptCacheFile* AptJob::aptCacheFile() const
+AptCacheFile *AptJob::aptCacheFile() const
 {
     return m_cache;
 }
@@ -812,7 +804,6 @@ void AptJob::emitPackageDetail(const pkgCache::VerIterator &ver)
         return;
     }
 
-    const pkgCache::PkgIterator &pkg = ver.ParentPkg();
     std::string section = ver.Section() == NULL ? "" : ver.Section();
 
     size_t found;
@@ -822,23 +813,17 @@ void AptJob::emitPackageDetail(const pkgCache::VerIterator &ver)
     pkgCache::VerFileIterator vf = ver.FileList();
     pkgRecords::Parser &rec = m_cache->GetPkgRecords()->Lookup(vf);
 
-    long size;
-    if (pkg->CurrentState == pkgCache::State::Installed && pkg.CurrentVer() == ver) {
-        // if the package is installed emit the installed size
-        size = ver->InstalledSize;
-    } else {
-        size = ver->Size;
-    }
-
     g_autofree gchar *package_id = m_cache->buildPackageId(ver);
-    pk_backend_job_details(m_job,
-                           package_id,
-                           m_cache->getShortDescription(ver).c_str(),
-                           "unknown",
-                           get_enum_group(section),
-                           m_cache->getLongDescriptionParsed(ver).c_str(),
-                           rec.Homepage().c_str(),
-                           size);
+    pk_backend_job_details(
+        m_job,
+        package_id,
+        m_cache->getShortDescription(ver).c_str(),
+        "unknown",
+        get_enum_group(section),
+        m_cache->getLongDescriptionParsed(ver).c_str(),
+        rec.Homepage().c_str(),
+        ver->InstalledSize,
+        ver->Size);
 }
 
 void AptJob::emitDetails(PkgList &pkgs)
@@ -900,13 +885,7 @@ void AptJob::stageUpdateDetail(GPtrArray *updateArray, const pkgCache::VerIterat
 
         // fetch the changelog
         pk_backend_job_set_status(m_job, PK_STATUS_ENUM_DOWNLOAD_CHANGELOG);
-        changelog = fetchChangelogData(*m_cache,
-                                       fetcher,
-                                       candver,
-                                       currver,
-                                       &update_text,
-                                       &updated,
-                                       &issued);
+        changelog = fetchChangelogData(*m_cache, fetcher, candver, currver, &update_text, &updated, &issued);
     }
 
     // Check if the update was updates since it was issued
@@ -923,8 +902,7 @@ void AptJob::stageUpdateDetail(GPtrArray *updateArray, const pkgCache::VerIterat
         updateState = PK_UPDATE_STATE_ENUM_STABLE;
     } else if (archive.compare("testing") == 0) {
         updateState = PK_UPDATE_STATE_ENUM_TESTING;
-    } else if (archive.compare("unstable")  == 0 ||
-               archive.compare("experimental") == 0) {
+    } else if (archive.compare("unstable") == 0 || archive.compare("experimental") == 0) {
         updateState = PK_UPDATE_STATE_ENUM_UNSTABLE;
     }
 
@@ -933,7 +911,7 @@ void AptJob::stageUpdateDetail(GPtrArray *updateArray, const pkgCache::VerIterat
         restart = PK_RESTART_ENUM_SYSTEM;
     }
 
-    g_auto(GStrv) updates = (gchar **) g_malloc(2 * sizeof(gchar *));
+    g_auto(GStrv) updates = (gchar **)g_malloc(2 * sizeof(gchar *));
     updates[0] = current_package_id;
     updates[1] = NULL;
 
@@ -941,11 +919,9 @@ void AptJob::stageUpdateDetail(GPtrArray *updateArray, const pkgCache::VerIterat
     g_autoptr(GPtrArray) cve_urls = getCVEUrls(changelog);
     g_autoptr(GPtrArray) obsoletes = g_ptr_array_new();
 
-    for (auto deps = candver.DependsList(); not deps.end(); ++deps)
-    {
-        if (deps->Type == pkgCache::Dep::Obsoletes)
-        {
-            g_ptr_array_add(obsoletes, (void*) deps.TargetPkg().Name());
+    for (auto deps = candver.DependsList(); not deps.end(); ++deps) {
+        if (deps->Type == pkgCache::Dep::Obsoletes) {
+            g_ptr_array_add(obsoletes, (void *)deps.TargetPkg().Name());
         }
     }
 
@@ -953,27 +929,40 @@ void AptJob::stageUpdateDetail(GPtrArray *updateArray, const pkgCache::VerIterat
     g_ptr_array_add(obsoletes, NULL);
 
     // construct the update item with out newly gathered data
-    PkUpdateDetail *item = pk_update_detail_new ();
-    g_object_set(item,
-              "package-id", package_id,
-              "updates", updates, //const gchar *updates
-              "obsoletes", (gchar **) obsoletes->pdata, //const gchar *obsoletes
-              "vendor-urls", NULL, //const gchar *vendor_url
-              "bugzilla-urls", (gchar **) bugzilla_urls->pdata, // gchar **bugzilla_urls
-              "cve-urls", (gchar **) cve_urls->pdata, // gchar **cve_urls
-              "restart", restart, //PkRestartEnum restart
-              "update-text", update_text.c_str(), //const gchar *update_text
-              "changelog", changelog.c_str(), //const gchar *changelog
-              "state", updateState, //PkUpdateStateEnum state
-              "issued", issued.c_str(), //const gchar *issued_text
-              "updated", updated.c_str(), //const gchar *updated_text
-              NULL);
+    PkUpdateDetail *item = pk_update_detail_new();
+    g_object_set(
+        item,
+        "package-id",
+        package_id,
+        "updates",
+        updates, // const gchar *updates
+        "obsoletes",
+        (gchar **)obsoletes->pdata, // const gchar *obsoletes
+        "vendor-urls",
+        NULL, // const gchar *vendor_url
+        "bugzilla-urls",
+        (gchar **)bugzilla_urls->pdata, // gchar **bugzilla_urls
+        "cve-urls",
+        (gchar **)cve_urls->pdata, // gchar **cve_urls
+        "restart",
+        restart, // PkRestartEnum restart
+        "update-text",
+        update_text.c_str(), // const gchar *update_text
+        "changelog",
+        changelog.c_str(), // const gchar *changelog
+        "state",
+        updateState, // PkUpdateStateEnum state
+        "issued",
+        issued.c_str(), // const gchar *issued_text
+        "updated",
+        updated.c_str(), // const gchar *updated_text
+        NULL);
     g_ptr_array_add(updateArray, item);
 }
 
 void AptJob::emitUpdateDetails(const PkgList &pkgs)
 {
-    g_autoptr(GPtrArray) updateDetailsArray = g_ptr_array_new_with_free_func ((GDestroyNotify) g_object_unref);
+    g_autoptr(GPtrArray) updateDetailsArray = g_ptr_array_new_with_free_func((GDestroyNotify)g_object_unref);
 
     for (const PkgInfo &pi : pkgs) {
         if (m_cancel)
@@ -985,9 +974,7 @@ void AptJob::emitUpdateDetails(const PkgList &pkgs)
     pk_backend_job_update_details(m_job, updateDetailsArray);
 }
 
-void AptJob::getDepends(PkgList &output,
-                         const pkgCache::VerIterator &ver,
-                         bool recursive)
+void AptJob::getDepends(PkgList &output, const pkgCache::VerIterator &ver, bool recursive)
 {
     pkgCache::DepIterator dep = ver.DependsList();
     while (!dep.end()) {
@@ -995,28 +982,26 @@ void AptJob::getDepends(PkgList &output,
             break;
         }
 
-        const pkgCache::VerIterator &ver = m_cache->findVer(dep.TargetPkg());
+        const auto &dver = m_cache->findVer(dep.TargetPkg());
         // Ignore packages that exist only due to dependencies.
-        if (ver.end()) {
+        if (dver.end()) {
             dep++;
             continue;
         } else if (dep->Type == pkgCache::Dep::Depends) {
             if (recursive) {
                 if (!output.contains(dep.TargetPkg())) {
-                    output.append(ver);
-                    getDepends(output, ver, recursive);
+                    output.append(dver);
+                    getDepends(output, dver, recursive);
                 }
             } else {
-                output.append(ver);
+                output.append(dver);
             }
         }
         dep++;
     }
 }
 
-void AptJob::getRequires(PkgList &output,
-                          const pkgCache::VerIterator &ver,
-                          bool recursive)
+void AptJob::getRequires(PkgList &output, const pkgCache::VerIterator &ver, bool recursive)
 {
     for (pkgCache::PkgIterator parentPkg = m_cache->GetPkgCache()->PkgBegin(); !parentPkg.end(); ++parentPkg) {
         if (m_cancel) {
@@ -1062,7 +1047,7 @@ PkgList AptJob::getPackages()
         }
 
         // Ignore packages that exist only due to dependencies.
-        if(pkg.VersionList().end() && pkg.ProvidesList().end()) {
+        if (pkg.VersionList().end() && pkg.ProvidesList().end()) {
             continue;
         }
 
@@ -1086,7 +1071,7 @@ PkgList AptJob::getPackagesFromRepo(SourcesList::SourceRecord *&rec)
         }
 
         // Ignore packages that exist only due to dependencies.
-        if(pkg.VersionList().end() && pkg.ProvidesList().end()) {
+        if (pkg.VersionList().end() && pkg.ProvidesList().end()) {
             continue;
         }
 
@@ -1103,7 +1088,7 @@ PkgList AptJob::getPackagesFromRepo(SourcesList::SourceRecord *&rec)
 
         // Distro name
         pkgCache::VerFileIterator vf = ver.FileList();
-        if (vf.File().Archive() == NULL || rec->Dist.compare(vf.File().Archive()) != 0){
+        if (vf.File().Archive() == NULL || rec->Dist.compare(vf.File().Archive()) != 0) {
             continue;
         }
 
@@ -1112,8 +1097,8 @@ PkgList AptJob::getPackagesFromRepo(SourcesList::SourceRecord *&rec)
             continue;
         }
 
-        // Check if the site the package comes from is include in the Repo uri
-        if (vf.File().Site() == NULL || rec->URI.find(vf.File().Site()) == std::string::npos) {
+        // Check if the site the package comes from is included in the Repo uri
+        if (vf.File().Site() == NULL || rec->PrimaryURI.find(vf.File().Site()) == std::string::npos) {
             continue;
         }
 
@@ -1132,9 +1117,7 @@ PkgList AptJob::getPackagesFromGroup(gchar **values)
     uint len = g_strv_length(values);
     for (uint i = 0; i < len; i++) {
         if (values[i] == NULL) {
-            pk_backend_job_error_code(m_job,
-                                      PK_ERROR_ENUM_GROUP_NOT_FOUND,
-                                      "An empty group was received");
+            pk_backend_job_error_code(m_job, PK_ERROR_ENUM_GROUP_NOT_FOUND, "An empty group was received");
             return output;
         } else {
             groups.push_back(pk_group_enum_from_string(values[i]));
@@ -1173,16 +1156,13 @@ PkgList AptJob::getPackagesFromGroup(gchar **values)
     return output;
 }
 
-bool AptJob::matchesQueries(const vector<string> &queries, string s) {
+bool AptJob::matchesQueries(const vector<string> &queries, string s)
+{
     for (string query : queries) {
         // Case insensitive "string.contains"
-        auto it = std::search(
-            s.begin(), s.end(),
-            query.begin(), query.end(),
-            [](unsigned char ch1, unsigned char ch2) {
-                return std::tolower(ch1) == std::tolower(ch2);
-            }
-        );
+        auto it = std::search(s.begin(), s.end(), query.begin(), query.end(), [](unsigned char ch1, unsigned char ch2) {
+            return std::tolower(ch1) == std::tolower(ch2);
+        });
 
         if (it != s.end()) {
             return true;
@@ -1242,8 +1222,7 @@ PkgList AptJob::searchPackageDetails(const vector<string> &queries)
 
         const pkgCache::VerIterator &ver = m_cache->findVer(pkg);
         if (ver.end() == false) {
-            if (matchesQueries(queries, pkg.Name()) ||
-                    matchesQueries(queries, (*m_cache).getLongDescription(ver))) {
+            if (matchesQueries(queries, pkg.Name()) || matchesQueries(queries, (*m_cache).getLongDescription(ver))) {
                 // The package matched
                 output.append(ver);
             }
@@ -1295,7 +1274,7 @@ PkgList AptJob::searchPackageFiles(gchar **values)
         }
     }
 
-    if(regcomp(&re, search.c_str(), REG_NOSUB) != 0) {
+    if (regcomp(&re, search.c_str(), REG_NOSUB) != 0) {
         g_debug("Regex compilation error");
         return output;
     }
@@ -1303,7 +1282,7 @@ PkgList AptJob::searchPackageFiles(gchar **values)
     DIR *dp;
     struct dirent *dirp;
     if (!(dp = opendir("/var/lib/dpkg/info/"))) {
-        g_debug ("Error opening /var/lib/dpkg/info/\n");
+        g_debug("Error opening /var/lib/dpkg/info/\n");
         regfree(&re);
         return output;
     }
@@ -1355,7 +1334,7 @@ PkgList AptJob::searchPackageFiles(gchar **values)
             }
 
             if (pkg->CurrentState != pkgCache::State::Installed) {
-                 continue;
+                continue;
             }
         }
 
@@ -1369,14 +1348,18 @@ PkgList AptJob::searchPackageFiles(gchar **values)
     return output;
 }
 
-PkgList AptJob::getUpdates(PkgList &blocked, PkgList &downgrades, PkgList &installs, PkgList &removals, PkgList &obsoleted)
+bool AptJob::getUpdates(
+    PkgList &updates,
+    PkgList &blocked,
+    PkgList &downgrades,
+    PkgList &installs,
+    PkgList &removals,
+    PkgList &obsoleted)
 {
-    PkgList updates;
-
     if (m_cache->DistUpgrade() == false) {
         m_cache->ShowBroken(false);
         g_debug("Internal error, DistUpgrade broke stuff");
-        return updates;
+        return false;
     }
 
     for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); !pkg.end(); ++pkg) {
@@ -1396,9 +1379,7 @@ PkgList AptJob::getUpdates(PkgList &blocked, PkgList &downgrades, PkgList &insta
             if (!ver.end()) {
                 downgrades.append(ver);
             }
-        } else if (state.Upgradable() == true &&
-                   pkg->CurrentVer != 0 &&
-                   state.Delete() == false) {
+        } else if (state.Upgradable() == true && pkg->CurrentVer != 0 && state.Delete() == false) {
             const pkgCache::VerIterator &ver = m_cache->findCandidateVer(pkg);
             if (!ver.end()) {
                 blocked.append(ver);
@@ -1413,21 +1394,19 @@ PkgList AptJob::getUpdates(PkgList &blocked, PkgList &downgrades, PkgList &insta
             if (!ver.end()) {
                 bool is_obsoleted = false;
 
-                for (pkgCache::DepIterator D = pkg.RevDependsList(); not D.end(); ++D)
-                {
-                    if ((D->Type == pkgCache::Dep::Obsoletes)
-                        && ((*m_cache)[D.ParentPkg()].CandidateVer != nullptr)
+                for (pkgCache::DepIterator D = pkg.RevDependsList(); not D.end(); ++D) {
+                    if ((D->Type == pkgCache::Dep::Obsoletes) && ((*m_cache)[D.ParentPkg()].CandidateVer != nullptr)
                         && (*m_cache)[D.ParentPkg()].CandidateVerIter(*m_cache).Downloadable()
-                        && ((pkgCache::Version*)D.ParentVer() == (*m_cache)[D.ParentPkg()].CandidateVer)
+                        && ((pkgCache::Version *)D.ParentVer() == (*m_cache)[D.ParentPkg()].CandidateVer)
                         && (*m_cache)->VS().CheckDep(pkg.CurrentVer().VerStr(), D->CompareOp, D.TargetVer())
-                        && ((*m_cache)->GetPolicy().GetPriority(D.ParentPkg()) >= (*m_cache)->GetPolicy().GetPriority(pkg)))
-                    {
+                        && ((*m_cache)->GetPolicy().GetPriority(D.ParentPkg())
+                            >= (*m_cache)->GetPolicy().GetPriority(pkg))) {
                         is_obsoleted = true;
                         break;
                     }
                 }
 
-                if (is_obsoleted ) {
+                if (is_obsoleted) {
                     /* Obsoleted packages */
                     obsoleted.append(ver);
                 } else {
@@ -1438,7 +1417,17 @@ PkgList AptJob::getUpdates(PkgList &blocked, PkgList &downgrades, PkgList &insta
         }
     }
 
-    return updates;
+    // DistUpgrade() marks ALL packages for upgrade in the cache.
+    // We need to clear these marks again, to not interfere with later actions
+    // where e.g. the user only selected *some* package for upgrade.
+    // We do this by creating a temporary ActionGroup scope that will be discarded.
+    {
+        pkgDepCache::ActionGroup clearGroup(*m_cache);
+        for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); !pkg.end(); ++pkg)
+            (*m_cache)->MarkKeep(pkg, false);
+    }
+
+    return true;
 }
 
 // used to return files it reads, using the info from the files in /var/lib/dpkg/info/
@@ -1448,23 +1437,22 @@ void AptJob::providesMimeType(PkgList &output, gchar **values)
     g_autoptr(GError) error = NULL;
     std::vector<string> pkg_names;
 
-    pool = as_pool_new ();
+    pool = as_pool_new();
 
     /* don't monitor cache locations or load Flatpak data */
-    as_pool_remove_flags (pool, AS_POOL_FLAG_MONITOR);
-    as_pool_remove_flags (pool, AS_POOL_FLAG_LOAD_FLATPAK);
+    as_pool_remove_flags(pool, AS_POOL_FLAG_MONITOR);
+    as_pool_remove_flags(pool, AS_POOL_FLAG_LOAD_FLATPAK);
 
     /* try to load the metadata pool */
-    if (!as_pool_load (pool, NULL, &error)) {
-        pk_backend_job_error_code(m_job,
-                                  PK_ERROR_ENUM_INTERNAL_ERROR,
-                                  "Failed to load AppStream metadata: %s", error->message);
+    if (!as_pool_load(pool, NULL, &error)) {
+        pk_backend_job_error_code(
+            m_job, PK_ERROR_ENUM_INTERNAL_ERROR, "Failed to load AppStream metadata: %s", error->message);
         return;
     }
 
     /* search for mimetypes for all values */
     for (guint i = 0; values[i] != NULL; i++) {
-#if AS_CHECK_VERSION(1,0,0)
+#if AS_CHECK_VERSION(1, 0, 0)
         g_autoptr(AsComponentBox) result = NULL;
 #else
         g_autoptr(GPtrArray) result = NULL;
@@ -1472,25 +1460,26 @@ void AptJob::providesMimeType(PkgList &output, gchar **values)
         if (m_cancel)
             break;
 
-#if AS_CHECK_VERSION(1,0,0)
-        result = as_pool_get_components_by_provided_item (pool, AS_PROVIDED_KIND_MEDIATYPE, values[i]);
-        for (guint j = 0; j < as_component_box_len (result); j++) {
+#if AS_CHECK_VERSION(1, 0, 0)
+        result = as_pool_get_components_by_provided_item(pool, AS_PROVIDED_KIND_MEDIATYPE, values[i]);
+        for (guint j = 0; j < as_component_box_len(result); j++) {
             const gchar *pkgname;
-            AsComponent *cpt = as_component_box_index (result, j);
+            AsComponent *cpt = as_component_box_index(result, j);
 #else
-        result = as_pool_get_components_by_provided_item (pool, AS_PROVIDED_KIND_MEDIATYPE, values[i]);
+        result = as_pool_get_components_by_provided_item(pool, AS_PROVIDED_KIND_MEDIATYPE, values[i]);
         for (guint j = 0; j < result->len; j++) {
             const gchar *pkgname;
-            AsComponent *cpt = AS_COMPONENT (g_ptr_array_index (result, j));
+            AsComponent *cpt = AS_COMPONENT(g_ptr_array_index(result, j));
 #endif
             /* sanity check */
-            pkgname = as_component_get_pkgname (cpt);
+            pkgname = as_component_get_pkgname(cpt);
             if (pkgname == NULL) {
-                g_warning ("Component %s has no package name (it was ignored in the search).", as_component_get_data_id (cpt));
+                g_warning(
+                    "Component %s has no package name (it was ignored in the search).", as_component_get_data_id(cpt));
                 continue;
             }
 
-            pkg_names.push_back (pkgname);
+            pkg_names.push_back(pkgname);
         }
     }
 
@@ -1516,14 +1505,11 @@ bool AptJob::isApplication(const pkgCache::VerIterator &ver)
     gchar *fileName;
     string line;
 
-    fileName = g_strdup_printf("/var/lib/dpkg/info/%s:%s.list",
-                               ver.ParentPkg().Name(),
-                               ver.Arch());
+    fileName = g_strdup_printf("/var/lib/dpkg/info/%s:%s.list", ver.ParentPkg().Name(), ver.Arch());
     if (!FileExists(fileName)) {
         g_free(fileName);
         // if the file was not found try without the arch field
-        fileName = g_strdup_printf("/var/lib/dpkg/info/%s.list",
-                                   ver.ParentPkg().Name());
+        fileName = g_strdup_printf("/var/lib/dpkg/info/%s.list", ver.ParentPkg().Name());
     }
 
     if (FileExists(fileName)) {
@@ -1554,16 +1540,11 @@ void AptJob::emitPackageFiles(const gchar *pi)
 
     g_auto(GStrv) parts = pk_package_id_split(pi);
     string fName;
-    fName = "/var/lib/dpkg/info/" +
-            string(parts[PK_PACKAGE_ID_NAME]) +
-            ":" +
-            string(parts[PK_PACKAGE_ID_ARCH]) +
-            ".list";
+    fName = "/var/lib/dpkg/info/" + string(parts[PK_PACKAGE_ID_NAME]) + ":" + string(parts[PK_PACKAGE_ID_ARCH])
+            + ".list";
     if (!FileExists(fName)) {
         // if the file was not found try without the arch field
-        fName = "/var/lib/dpkg/info/" +
-                string(parts[PK_PACKAGE_ID_NAME]) +
-                ".list";
+        fName = "/var/lib/dpkg/info/" + string(parts[PK_PACKAGE_ID_NAME]) + ".list";
     }
 
     if (FileExists(fName)) {
@@ -1582,7 +1563,7 @@ void AptJob::emitPackageFiles(const gchar *pi)
 
         if (files->len) {
             g_ptr_array_add(files, NULL);
-            pk_backend_job_files(m_job, pi, (gchar **) files->pdata);
+            pk_backend_job_files(m_job, pi, (gchar **)files->pdata);
         }
         g_ptr_array_unref(files);
     }
@@ -1591,26 +1572,24 @@ void AptJob::emitPackageFiles(const gchar *pi)
 void AptJob::emitPackageFilesLocal(const gchar *file)
 {
     DebFile deb(file);
-    if (!deb.isValid()){
+    if (!deb.isValid()) {
         return;
     }
 
-    g_autofree gchar *package_id = pk_package_id_build(deb.packageName().c_str(),
-                                                       deb.version().c_str(),
-                                                       deb.architecture().c_str(),
-                                                       file);
+    g_autofree gchar *package_id = pk_package_id_build(
+        deb.packageName().c_str(), deb.version().c_str(), deb.architecture().c_str(), file);
 
     g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_free);
-    for (auto file : deb.files()) {
-        g_ptr_array_add(files, g_canonicalize_filename(file.c_str(), "/"));
+    for (auto cFile : deb.files()) {
+        g_ptr_array_add(files, g_canonicalize_filename(cFile.c_str(), "/"));
     }
     g_ptr_array_add(files, NULL);
-    pk_backend_job_files(m_job, package_id, (gchar **) files->pdata);
+    pk_backend_job_files(m_job, package_id, (gchar **)files->pdata);
 }
 
 /**
-  * Check if package is officially supported by the current distribution
-  */
+ * Check if package is officially supported by the current distribution
+ */
 bool AptJob::packageIsSupported(const pkgCache::VerIterator &verIter, string component)
 {
     string origin;
@@ -1631,11 +1610,10 @@ bool AptJob::packageIsSupported(const pkgCache::VerIterator &verIter, string com
     PkBitfield flags = pk_backend_job_get_transaction_flags(m_job);
     bool trusted = checkTrusted(fetcher, flags);
 
-    if ((origin.compare("Debian") == 0) || (origin.compare("Ubuntu") == 0))  {
-        if ((component.compare("main") == 0 ||
-             component.compare("restricted") == 0 ||
-             component.compare("unstable") == 0 ||
-             component.compare("testing") == 0) && trusted) {
+    if ((origin.compare("Debian") == 0) || (origin.compare("Ubuntu") == 0)) {
+        if ((component.compare("main") == 0 || component.compare("restricted") == 0
+             || component.compare("unstable") == 0 || component.compare("testing") == 0)
+            && trusted) {
             return true;
         }
     }
@@ -1651,7 +1629,7 @@ bool AptJob::checkTrusted(pkgAcquire &fetcher, PkBitfield flags)
         if (!(*I)->IsTrusted()) {
             // The pkgAcquire::Item had a version hiden on it's subclass
             // pkgAcqArchive but it was protected our subclass exposes that
-            pkgAcqArchiveSane *archive = static_cast<pkgAcqArchiveSane*>(dynamic_cast<pkgAcqArchive*>(*I));
+            pkgAcqArchiveSane *archive = static_cast<pkgAcqArchiveSane *>(dynamic_cast<pkgAcqArchive *>(*I));
             if (archive == nullptr) {
                 continue;
             }
@@ -1672,17 +1650,18 @@ bool AptJob::checkTrusted(pkgAcquire &fetcher, PkBitfield flags)
     } else if (pk_bitfield_contain(flags, PK_TRANSACTION_FLAG_ENUM_ONLY_TRUSTED)) {
         // We are NOT simulating and have untrusted packages
         // fail the transaction.
-        pk_backend_job_error_code(m_job,
-                                  PK_ERROR_ENUM_CANNOT_INSTALL_REPO_UNSIGNED,
-                                  "The following packages cannot be authenticated:\n%s",
-                                  UntrustedList.c_str());
+        pk_backend_job_error_code(
+            m_job,
+            PK_ERROR_ENUM_CANNOT_INSTALL_REPO_UNSIGNED,
+            "The following packages cannot be authenticated:\n%s",
+            UntrustedList.c_str());
         _error->Discard();
 
         return false;
     } else {
         // We are NOT simulating and have untrusted packages
         // But the user didn't set ONLY_TRUSTED flag
-        g_debug ("Authentication warning overridden.\n");
+        g_debug("Authentication warning overridden.\n");
         return true;
     }
 }
@@ -1699,7 +1678,7 @@ PkgList AptJob::checkChangedPackages(bool emitChanged)
     PkgList downgrading;
     PkgList obsoleting;
 
-    for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); ! pkg.end(); ++pkg) {
+    for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); !pkg.end(); ++pkg) {
         if ((*m_cache)[pkg].NewInstall() == true) {
             // installing;
             const pkgCache::VerIterator &ver = m_cache->findCandidateVer(pkg);
@@ -1720,15 +1699,13 @@ PkgList AptJob::checkChangedPackages(bool emitChanged)
 
                 bool is_obsoleted = false;
 
-                for (pkgCache::DepIterator D = pkg.RevDependsList(); not D.end(); ++D)
-                {
-                    if ((D->Type == pkgCache::Dep::Obsoletes)
-                            && ((*m_cache)[D.ParentPkg()].CandidateVer != nullptr)
-                            && (*m_cache)[D.ParentPkg()].CandidateVerIter(*m_cache).Downloadable()
-                            && ((pkgCache::Version*)D.ParentVer() == (*m_cache)[D.ParentPkg()].CandidateVer)
-                            && (*m_cache)->VS().CheckDep(pkg.CurrentVer().VerStr(), D->CompareOp, D.TargetVer())
-                            && ((*m_cache)->GetPolicy().GetPriority(D.ParentPkg()) >= (*m_cache)->GetPolicy().GetPriority(pkg)))
-                    {
+                for (pkgCache::DepIterator D = pkg.RevDependsList(); not D.end(); ++D) {
+                    if ((D->Type == pkgCache::Dep::Obsoletes) && ((*m_cache)[D.ParentPkg()].CandidateVer != nullptr)
+                        && (*m_cache)[D.ParentPkg()].CandidateVerIter(*m_cache).Downloadable()
+                        && ((pkgCache::Version *)D.ParentVer() == (*m_cache)[D.ParentPkg()].CandidateVer)
+                        && (*m_cache)->VS().CheckDep(pkg.CurrentVer().VerStr(), D->CompareOp, D.TargetVer())
+                        && ((*m_cache)->GetPolicy().GetPriority(D.ParentPkg())
+                            >= (*m_cache)->GetPolicy().GetPriority(pkg))) {
                         is_obsoleted = true;
                         break;
                     }
@@ -1773,11 +1750,11 @@ PkgList AptJob::checkChangedPackages(bool emitChanged)
 
     if (emitChanged) {
         // emit packages that have changes
-        emitPackages(obsoleting,  PK_FILTER_ENUM_NONE, PK_INFO_ENUM_OBSOLETING);
-        emitPackages(removing,    PK_FILTER_ENUM_NONE, PK_INFO_ENUM_REMOVING);
+        emitPackages(obsoleting, PK_FILTER_ENUM_NONE, PK_INFO_ENUM_OBSOLETING);
+        emitPackages(removing, PK_FILTER_ENUM_NONE, PK_INFO_ENUM_REMOVING);
         emitPackages(downgrading, PK_FILTER_ENUM_NONE, PK_INFO_ENUM_DOWNGRADING);
-        emitPackages(installing,  PK_FILTER_ENUM_NONE, PK_INFO_ENUM_INSTALLING);
-        emitPackages(updating,    PK_FILTER_ENUM_NONE, PK_INFO_ENUM_UPDATING);
+        emitPackages(installing, PK_FILTER_ENUM_NONE, PK_INFO_ENUM_INSTALLING);
+        emitPackages(updating, PK_FILTER_ENUM_NONE, PK_INFO_ENUM_UPDATING);
     }
 
     return ret;
@@ -1793,8 +1770,7 @@ pkgCache::VerIterator AptJob::findTransactionPackage(const std::string &name)
 
     const pkgCache::PkgIterator &pkg = (*m_cache)->FindPkg(name);
     // Ignore packages that could not be found or that exist only due to dependencies.
-    if (pkg.end() == true ||
-            (pkg.VersionList().end() && pkg.ProvidesList().end())) {
+    if (pkg.end() == true || (pkg.VersionList().end() && pkg.ProvidesList().end())) {
         return pkgCache::VerIterator();
     }
 
@@ -1820,7 +1796,7 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
         int len = read(fd, buf, 1);
 
         // nothing was read
-        if(len < 1)
+        if (len < 1)
             break;
 
         // update the time we last saw some action
@@ -1830,16 +1806,16 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
             if (m_cancel)
                 kill(m_child_pid, SIGTERM);
 
-            //cout << "got line: " << line << endl;
+            // cout << "got line: " << line << endl;
 
-            g_auto(GStrv) split   = g_strsplit(line, ":",5);
-            const gchar *status   = g_strstrip(split[0]);
-            const gchar *pkg      = g_strstrip(split[1]);
-            const gchar *percent  = g_strstrip(split[2]);
+            g_auto(GStrv) split = g_strsplit(line, ":", 5);
+            const gchar *status = g_strstrip(split[0]);
+            const gchar *pkg = g_strstrip(split[1]);
+            const gchar *percent = g_strstrip(split[2]);
             const std::string str = g_strstrip(split[3]);
 
             // major problem here, we got unexpected input. should _never_ happen
-            if(pkg == nullptr && status == nullptr)
+            if (pkg == nullptr && status == nullptr)
                 continue;
 
             // Since PackageKit doesn't emulate finished anymore
@@ -1856,10 +1832,8 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
             // first check for errors and conf-file prompts
             if (strstr(status, "pmerror") != NULL) {
                 // error from dpkg
-                pk_backend_job_error_code(m_job,
-                                          PK_ERROR_ENUM_PACKAGE_FAILED_TO_INSTALL,
-                                          "Error while installing package: %s",
-                                          str.c_str());
+                pk_backend_job_error_code(
+                    m_job, PK_ERROR_ENUM_PACKAGE_FAILED_TO_INSTALL, "Error while installing package: %s", str.c_str());
                 if (errorEmitted != nullptr)
                     *errorEmitted = true;
             } else if (strstr(status, "pmconffile") != NULL) {
@@ -1868,20 +1842,20 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
                 string orig_file, new_file;
 
                 // go to first ' and read until the end
-                for(;str[i] != '\'' || str[i] == 0; i++)
+                for (; str[i] != '\'' || str[i] == 0; i++)
                     /*nothing*/
                     ;
                 i++;
-                for(;str[i] != '\'' || str[i] == 0; i++)
+                for (; str[i] != '\'' || str[i] == 0; i++)
                     orig_file.append(1, str[i]);
                 i++;
 
                 // same for second ' and read until the end
-                for(;str[i] != '\'' || str[i] == 0; i++)
+                for (; str[i] != '\'' || str[i] == 0; i++)
                     /*nothing*/
                     ;
                 i++;
-                for(;str[i] != '\'' || str[i] == 0; i++)
+                for (; str[i] != '\'' || str[i] == 0; i++)
                     new_file.append(1, str[i]);
                 i++;
 
@@ -1890,7 +1864,7 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
                 gchar **argv;
                 gchar **envp;
                 GError *error = NULL;
-                argv = (gchar **) g_malloc(5 * sizeof(gchar *));
+                argv = (gchar **)g_malloc(5 * sizeof(gchar *));
                 argv[0] = filename;
                 argv[1] = g_strdup(m_lastPackage.c_str());
                 argv[2] = g_strdup(orig_file.c_str());
@@ -1899,32 +1873,33 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
 
                 const gchar *socket = pk_backend_job_get_frontend_socket(m_job);
                 if ((m_interactive) && (socket != NULL)) {
-                    envp = (gchar **) g_malloc(3 * sizeof(gchar *));
+                    envp = (gchar **)g_malloc(3 * sizeof(gchar *));
                     envp[0] = g_strdup("DEBIAN_FRONTEND=passthrough");
                     envp[1] = g_strdup_printf("DEBCONF_PIPE=%s", socket);
                     envp[2] = NULL;
                 } else {
                     // we don't have a socket set or are non-interactive. Use the noninteractive frontend.
-                    envp = (gchar **) g_malloc(2 * sizeof(gchar *));
+                    envp = (gchar **)g_malloc(2 * sizeof(gchar *));
                     envp[0] = g_strdup("DEBIAN_FRONTEND=noninteractive");
                     envp[1] = NULL;
                 }
 
                 gboolean ret;
                 gint exitStatus;
-                ret = g_spawn_sync(NULL, // working dir
-                                   argv, // argv
-                                   envp, // envp
-                                   G_SPAWN_LEAVE_DESCRIPTORS_OPEN,
-                                   NULL, // child_setup
-                                   NULL, // user_data
-                                   NULL, // standard_output
-                                   NULL, // standard_error
-                                   &exitStatus,
-                                   &error);
+                ret = g_spawn_sync(
+                    NULL, // working dir
+                    argv, // argv
+                    envp, // envp
+                    G_SPAWN_LEAVE_DESCRIPTORS_OPEN,
+                    NULL, // child_setup
+                    NULL, // user_data
+                    NULL, // standard_output
+                    NULL, // standard_error
+                    &exitStatus,
+                    &error);
 
                 int exit_code = WEXITSTATUS(exitStatus);
-                cout << filename << " " << exit_code << " ret: "<< ret << endl;
+                cout << filename << " " << exit_code << " ret: " << ret << endl;
 
                 g_strfreev(argv);
                 g_strfreev(envp);
@@ -2042,7 +2017,7 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
                     // cout << "Found Running dpkg! " << line << endl;
                 } else if (starts_with(str, "Running")) {
                     // cout << "Found Running! " << line << endl;
-                    pk_backend_job_set_status (m_job, PK_STATUS_ENUM_COMMIT);
+                    pk_backend_job_set_status(m_job, PK_STATUS_ENUM_COMMIT);
                 } else if (starts_with(str, "Installing")) {
                     // cout << "Found Installing! " << line << endl;
                     // FINISH the last package
@@ -2075,24 +2050,7 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
                         emitPackage(ver, PK_INFO_ENUM_REMOVING);
                         emitPackageProgress(ver, PK_STATUS_ENUM_REMOVE, m_lastSubProgress);
                     }
-                } else if (starts_with(str, "Purging")) {
-                    // cout << "Found Removing! " << line << endl;
-                    if (m_lastSubProgress >= 100 && !m_lastPackage.empty()) {
-                        // cout << "FINISH the last package: " << m_lastPackage << endl;
-                        const pkgCache::VerIterator &ver = findTransactionPackage(m_lastPackage);
-                        if (!ver.end()) {
-                            emitPackage(ver, PK_INFO_ENUM_FINISHED);
-                        }
-                    }
-                    m_lastSubProgress += 25;
-
-                    const pkgCache::VerIterator &ver = findTransactionPackage(pkg);
-                    if (!ver.end()) {
-                        emitPackage(ver, PK_INFO_ENUM_PURGING);
-                        emitPackageProgress(ver, PK_STATUS_ENUM_PURGE, m_lastSubProgress);
-                    }
-                } else if (starts_with(str, "Installed") ||
-                           starts_with(str, "Removed")) {
+                } else if (starts_with(str, "Installed") || starts_with(str, "Removed")) {
                     // cout << "Found FINISHED! " << line << endl;
                     m_lastSubProgress = 100;
                     const pkgCache::VerIterator &ver = findTransactionPackage(pkg);
@@ -2113,7 +2071,7 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
             }
 
             int val = atoi(percent);
-            //cout << "progress: " << val << endl;
+            // cout << "progress: " << val << endl;
             pk_backend_job_set_percentage(m_job, val);
 
             // clean-up
@@ -2134,8 +2092,10 @@ void AptJob::updateInterface(int fd, int writeFd, bool *errorEmitted)
 
     if ((now - m_lastTermAction) > m_terminalTimeout) {
         // get some debug info
-        g_warning("no statusfd changes/content updates in terminal for %i"
-                  " seconds",m_terminalTimeout);
+        g_warning(
+            "no statusfd changes/content updates in terminal for %i"
+            " seconds",
+            m_terminalTimeout);
         m_lastTermAction = time(NULL);
     }
 
@@ -2147,74 +2107,77 @@ PkgList AptJob::resolvePackageIds(gchar **package_ids, PkBitfield filters)
 {
     PkgList ret;
 
-    pk_backend_job_set_status (m_job, PK_STATUS_ENUM_QUERY);
+    pk_backend_job_set_status(m_job, PK_STATUS_ENUM_QUERY);
 
     // Don't fail if package list is empty
     if (package_ids == NULL)
         return ret;
 
-    for (uint i = 0; i < g_strv_length(package_ids); ++i) {
+    for (uint i = 0; package_ids[i] != nullptr; ++i) {
         if (m_cancel)
             break;
 
         const gchar *pkgid = package_ids[i];
 
         // Check if it's a valid package id
-        if (pk_package_id_check(pkgid) == false) {
-            string name(pkgid);
-            // Check if the package name didn't contains the arch field
-            if (name.find(':') == std::string::npos) {
-                // OK FindPkg is not suitable on muitarch without ":arch"
-                // it can only return one package in this case we need to
-                // search the whole package cache and match the package
-                // name manually
-                pkgCache::PkgIterator pkg;
-                // Name can be supplied user input and may not be an actually valid id. In this
-                // case FindGrp can come back with a bad group we shouldn't process any further
-                // as results are undefined.
-                pkgCache::GrpIterator grp = (*m_cache)->FindGrp(name);
-                for (pkg = grp.PackageList(); grp.IsGood() && pkg.end() == false; pkg = grp.NextPkg(pkg)) {
-                    if (m_cancel) {
-                        break;
-                    }
+        if (pk_package_id_check(pkgid)) {
+            const PkgInfo &pkgi = m_cache->resolvePkgID(pkgid);
+            // check to see if we found the package
+            if (!pkgi.ver.end())
+                ret.append(pkgi);
 
-                    // Ignore packages that exist only due to dependencies.
-                    if (pkg.VersionList().end() && pkg.ProvidesList().end()) {
-                        continue;
-                    }
+            continue;
+        }
 
-                    const pkgCache::VerIterator &ver = m_cache->findVer(pkg);
-                    // check to see if the provided package isn't virtual too
-                    if (!ver.end())
-                        ret.append(ver);
-
-                    const pkgCache::VerIterator &candidateVer = m_cache->findCandidateVer(pkg);
-                    // check to see if the provided package isn't virtual too
-                    if (!candidateVer.end())
-                        ret.append(candidateVer);
+        // Not a valid package id, try to find it by name
+        string name(pkgid);
+        // Check if the package name didn't contains the arch field
+        if (name.find(':') == std::string::npos) {
+            // OK FindPkg is not suitable on muitarch without ":arch"
+            // it can only return one package in this case we need to
+            // search the whole package cache and match the package
+            // name manually
+            pkgCache::PkgIterator pkg;
+            // Name can be supplied user input and may not be an actually valid id. In this
+            // case FindGrp can come back with a bad group we shouldn't process any further
+            // as results are undefined.
+            pkgCache::GrpIterator grp = (*m_cache)->FindGrp(name);
+            for (pkg = grp.PackageList(); grp.IsGood() && pkg.end() == false; pkg = grp.NextPkg(pkg)) {
+                if (m_cancel) {
+                    break;
                 }
-            } else {
-                const pkgCache::PkgIterator &pkg = (*m_cache)->FindPkg(name);
-                // Ignore packages that could not be found or that exist only due to dependencies.
-                if (pkg.end() == true || (pkg.VersionList().end() && pkg.ProvidesList().end())) {
+
+                // Ignore packages that exist only due to dependencies.
+                if (pkg.VersionList().end() && pkg.ProvidesList().end()) {
                     continue;
                 }
 
                 const pkgCache::VerIterator &ver = m_cache->findVer(pkg);
                 // check to see if the provided package isn't virtual too
-                if (ver.end() == false)
+                if (!ver.end())
                     ret.append(ver);
 
                 const pkgCache::VerIterator &candidateVer = m_cache->findCandidateVer(pkg);
                 // check to see if the provided package isn't virtual too
-                if (candidateVer.end() == false)
+                if (!candidateVer.end())
                     ret.append(candidateVer);
             }
         } else {
-            const PkgInfo &pkgi = m_cache->resolvePkgID(pkgid);
-            // check to see if we found the package
-            if (!pkgi.ver.end())
-                ret.append(pkgi);
+            const pkgCache::PkgIterator &pkg = (*m_cache)->FindPkg(name);
+            // Ignore packages that could not be found or that exist only due to dependencies.
+            if (pkg.end() == true || (pkg.VersionList().end() && pkg.ProvidesList().end())) {
+                continue;
+            }
+
+            const pkgCache::VerIterator &ver = m_cache->findVer(pkg);
+            // check to see if the provided package isn't virtual too
+            if (ver.end() == false)
+                ret.append(ver);
+
+            const pkgCache::VerIterator &candidateVer = m_cache->findCandidateVer(pkg);
+            // check to see if the provided package isn't virtual too
+            if (candidateVer.end() == false)
+                ret.append(candidateVer);
         }
     }
 
@@ -2273,15 +2236,143 @@ PkgList AptJob::resolveLocalFiles(gchar **localDebs)
 
         // TODO do we need this?
         // via cacheset to have our usual virtual handling
-        //APT::VersionContainerInterface::FromPackage(&(verset[MOD_INSTALL]), Cache, P, APT::CacheSetHelper::CANDIDATE, helper);
+        // APT::VersionContainerInterface::FromPackage(&(verset[MOD_INSTALL]), Cache, P, APT::CacheSetHelper::CANDIDATE,
+        // helper);
     }
     return ret;
 }
 
-bool AptJob::runTransaction(const PkgList &install, const PkgList &remove, const PkgList &purge, const PkgList &update,
-                             bool fixBroken, PkBitfield flags, bool autoremove)
+bool AptJob::resolvePackageUpdateIds(
+    gchar **package_ids,
+    PkgList &updates,
+    PkgList &downgrades,
+    PkgList &installs,
+    PkgList &removals,
+    PkgList &obsoleted)
 {
-    pk_backend_job_set_status (m_job, PK_STATUS_ENUM_RUNNING);
+    PkgList updateCandidates;
+    PkgList installCandidates;
+    PkgList removeCandidates;
+    PkgList obsoleteCandidates;
+    PkgList downgradeCandidates;
+    PkgList unusedBlocked;
+
+    // fetch update candidates
+    if (!getUpdates(
+            updateCandidates,
+            unusedBlocked,
+            downgradeCandidates,
+            installCandidates,
+            removeCandidates,
+            obsoleteCandidates))
+        return false;
+
+    // transform candidate lists into package-id lookup maps
+    std::unordered_map<std::string, PkgInfo> updateIdMap;
+    std::unordered_map<std::string, PkgInfo> downgradeIdMap;
+    std::unordered_map<std::string, PkgInfo> installIdMap;
+    std::unordered_map<std::string, PkgInfo> removalIdMap;
+    std::unordered_map<std::string, PkgInfo> obsoleteIdMap;
+
+    updateCandidates.removeDuplicates();
+    for (const auto &pkgInfo : updateCandidates) {
+        g_autofree gchar *pkid = m_cache->buildPackageId(pkgInfo.ver);
+        updateIdMap.emplace(pkid, pkgInfo);
+    }
+
+    downgradeCandidates.removeDuplicates();
+    for (const auto &pkgInfo : downgradeCandidates) {
+        g_autofree gchar *pkid = m_cache->buildPackageId(pkgInfo.ver);
+        downgradeIdMap.emplace(pkid, pkgInfo);
+    }
+
+    installCandidates.removeDuplicates();
+    for (const auto &pkgInfo : installCandidates) {
+        g_autofree gchar *pkid = m_cache->buildPackageId(pkgInfo.ver);
+        installIdMap.emplace(pkid, pkgInfo);
+    }
+
+    removeCandidates.removeDuplicates();
+    for (const auto &pkgInfo : removeCandidates) {
+        g_autofree gchar *pkid = m_cache->buildPackageId(pkgInfo.ver);
+        removalIdMap.emplace(pkid, pkgInfo);
+    }
+
+    obsoleteCandidates.removeDuplicates();
+    for (const auto &pkgInfo : obsoleteCandidates) {
+        g_autofree gchar *pkid = m_cache->buildPackageId(pkgInfo.ver);
+        obsoleteIdMap.emplace(pkid, pkgInfo);
+    }
+
+    // Resolve IDs
+    for (uint i = 0; package_ids[i] != nullptr; ++i) {
+        if (m_cancel)
+            return false;
+
+        const gchar *pkgid = package_ids[i];
+        if (!pk_package_id_check(pkgid)) {
+            pk_backend_job_error_code(
+                m_job, PK_ERROR_ENUM_PACKAGE_ID_INVALID, "Can not update package with invalid package id: %s", pkgid);
+            return false;
+        }
+
+        // Try to find the package ID in each map
+        bool found = false;
+
+        auto updateIt = updateIdMap.find(pkgid);
+        if (updateIt != updateIdMap.end()) {
+            updates.append(updateIt->second);
+            found = true;
+        } else {
+            auto downgradeIt = downgradeIdMap.find(pkgid);
+            if (downgradeIt != downgradeIdMap.end()) {
+                downgrades.append(downgradeIt->second);
+                found = true;
+            } else {
+                auto installIt = installIdMap.find(pkgid);
+                if (installIt != installIdMap.end()) {
+                    installs.append(installIt->second);
+                    found = true;
+                } else {
+                    auto removalIt = removalIdMap.find(pkgid);
+                    if (removalIt != removalIdMap.end()) {
+                        removals.append(removalIt->second);
+                        found = true;
+                    } else {
+                        auto obsoleteIt = obsoleteIdMap.find(pkgid);
+                        if (obsoleteIt != obsoleteIdMap.end()) {
+                            obsoleted.append(obsoleteIt->second);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // If the package ID wasn't found in any candidate set, error out
+        if (!found) {
+            pk_backend_job_error_code(
+                m_job,
+                PK_ERROR_ENUM_PACKAGE_NOT_FOUND,
+                "Package id '%s' is not available as an update candidate",
+                pkgid);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool AptJob::runTransaction(
+    const PkgList &install,
+    const PkgList &remove,
+    const PkgList &update,
+    bool fixBroken,
+    PkBitfield flags,
+    bool autoremove,
+    bool allowRemoveDeps)
+{
+    pk_backend_job_set_status(m_job, PK_STATUS_ENUM_RUNNING);
 
     // Enter the special broken fixing mode if the user specified arguments
     // THIS mode will run if fixBroken is false and the cache has broken packages
@@ -2302,8 +2393,16 @@ bool AptJob::runTransaction(const PkgList &install, const PkgList &remove, const
 
     // Calculate existing garbage before the transaction
     PkgList initial_garbage;
+    std::vector<unsigned int> explicitRemovalPkgIds;
+    explicitRemovalPkgIds.reserve(remove.size());
+
+    for (const PkgInfo &pkInfo : remove) {
+        if (!pkInfo.ver.end())
+            explicitRemovalPkgIds.push_back(pkInfo.ver.ParentPkg()->ID);
+    }
+
     if (autoremove) {
-        for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); ! pkg.end(); ++pkg) {
+        for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); !pkg.end(); ++pkg) {
             const pkgCache::VerIterator &ver = pkg.CurrentVer();
             if (!ver.end() && m_cache->isGarbage(pkg))
                 initial_garbage.append(ver);
@@ -2314,24 +2413,24 @@ bool AptJob::runTransaction(const PkgList &install, const PkgList &remove, const
     {
         pkgDepCache::ActionGroup group(*m_cache);
 
-        for (auto op : { Operation { install, false }, Operation { update, true } }) {
+        for (auto op : {
+                 Operation{install, false},
+                 Operation{update,  true }
+        }) {
             // We first need to mark all manual selections with AutoInst=false, so they influence which packages
             // are chosen when resolving dependencies.
             // Consider A depends X|Y, with installation of A,Y requested.
             // With just one run and AutoInst=true, A would be marked for install, it would auto-install X;
             // then Y is marked for install, and we end up with both X and Y marked for install.
             // With two runs (one without AutoInst and one with AutoInst), we first mark A and Y for install.
-            // In the 2nd run, when resolving X|Y APT notices that X is already marked for install, and does not install Y.
-            for (auto autoInst : { false, true }) {
+            // In the 2nd run, when resolving X|Y APT notices that X is already marked for install, and does not install
+            // Y.
+            for (auto autoInst : {false, true}) {
                 for (const PkgInfo &pkInfo : op.list) {
                     if (m_cancel) {
                         break;
                     }
-                    if (!m_cache->tryToInstall(Fix,
-                                               pkInfo,
-                                               autoInst,
-                                               op.preserveAuto,
-                                               attemptFixBroken)) {
+                    if (!m_cache->tryToInstall(Fix, pkInfo, autoInst, op.preserveAuto, attemptFixBroken)) {
                         return false;
                     }
                 }
@@ -2342,14 +2441,7 @@ bool AptJob::runTransaction(const PkgList &install, const PkgList &remove, const
             if (m_cancel)
                 break;
 
-            m_cache->tryToRemove(Fix, pkInfo, false);
-        }
-
-        for (const PkgInfo &pkInfo : purge) {
-             if (m_cancel)
-                 break;
- 
-            m_cache->tryToRemove(Fix, pkInfo, true);
+            m_cache->tryToRemove(Fix, pkInfo);
         }
 
         // Call the scored problem resolver
@@ -2365,14 +2457,50 @@ bool AptJob::runTransaction(const PkgList &install, const PkgList &remove, const
             m_cache->ShowBroken(false, PK_ERROR_ENUM_DEP_RESOLUTION_FAILED);
             return false;
         }
+
+        if (!allowRemoveDeps) {
+            std::vector<std::string> implicitRemovals;
+            for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); !pkg.end(); ++pkg) {
+                if (pkg->CurrentVer == 0 || !(*m_cache)[pkg].Delete())
+                    continue;
+
+                if (std::find(explicitRemovalPkgIds.begin(), explicitRemovalPkgIds.end(), pkg->ID)
+                    != explicitRemovalPkgIds.end()) {
+                    continue;
+                }
+
+                implicitRemovals.push_back(pkg.Name());
+            }
+
+            if (!implicitRemovals.empty()) {
+                std::string removalList;
+                for (size_t i = 0; i < implicitRemovals.size(); i++) {
+                    const auto &name = implicitRemovals[i];
+                    if (!removalList.empty())
+                        removalList += ", ";
+                    if (i >= 10) {
+                        removalList += "and more...";
+                        break;
+                    }
+                    removalList += name;
+                }
+
+                pk_backend_job_error_code(
+                    m_job,
+                    PK_ERROR_ENUM_DEP_RESOLUTION_FAILED,
+                    "The requested operation would remove dependent package(s): %s",
+                    removalList.c_str());
+                return false;
+            }
+        }
     }
 
     // Remove new garbage that is created
     if (autoremove) {
-        for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); ! pkg.end(); ++pkg) {
+        for (pkgCache::PkgIterator pkg = (*m_cache)->PkgBegin(); !pkg.end(); ++pkg) {
             const pkgCache::VerIterator &ver = pkg.CurrentVer();
             if (!ver.end() && !initial_garbage.contains(pkg) && m_cache->isGarbage(pkg))
-                m_cache->tryToRemove (Fix, PkgInfo(ver), purge.size() > 0);
+                m_cache->tryToRemove(Fix, PkgInfo(ver));
         }
     }
 
@@ -2418,7 +2546,7 @@ bool AptJob::installPackages(PkBitfield flags)
     bool simulate = pk_bitfield_contain(flags, PK_TRANSACTION_FLAG_ENUM_SIMULATE);
     PkBackend *backend = PK_BACKEND(pk_backend_job_get_backend(m_job));
 
-    //cout << "installPackages() called" << endl;
+    // cout << "installPackages() called" << endl;
 
     // check for essential packages!!!
     if (m_cache->isRemovingEssentialPackages()) {
@@ -2433,8 +2561,7 @@ bool AptJob::installPackages(PkBitfield flags)
         return false;
     }
 
-    if ((*m_cache)->DelCount() == 0 && (*m_cache)->InstCount() == 0 &&
-            (*m_cache)->BadCount() == 0) {
+    if ((*m_cache)->DelCount() == 0 && (*m_cache)->InstCount() == 0 && (*m_cache)->BadCount() == 0) {
         return true;
     }
 
@@ -2456,9 +2583,9 @@ bool AptJob::installPackages(PkBitfield flags)
     }
 
     // Create the package manager and prepare to download
-    std::unique_ptr<pkgPackageManager> PM (_system->CreatePM(*m_cache));
-    if (!PM->GetArchives(&fetcher, m_cache->GetSourceList(), m_cache->GetPkgRecords()) ||
-            _error->PendingError() == true) {
+    std::unique_ptr<pkgPackageManager> PM(_system->CreatePM(*m_cache));
+    if (!PM->GetArchives(&fetcher, m_cache->GetSourceList(), m_cache->GetPkgRecords())
+        || _error->PendingError() == true) {
         return false;
     }
 
@@ -2467,8 +2594,10 @@ bool AptJob::installPackages(PkBitfield flags)
     unsigned long long FetchPBytes = fetcher.PartialPresent();
     unsigned long long DebBytes = fetcher.TotalNeeded();
     if (DebBytes != (*m_cache)->DebSize()) {
-        g_debug ("%lld, %lld: How odd.. The sizes didn't match, email apt@packages.debian.org",
-                 DebBytes, (*m_cache)->DebSize());
+        g_debug(
+            "%lld, %lld: How odd.. The sizes didn't match, email apt@packages.debian.org",
+            DebBytes,
+            (*m_cache)->DebSize());
     }
 
     // Number of bytes
@@ -2479,9 +2608,7 @@ bool AptJob::installPackages(PkBitfield flags)
         // check network state if we are going to download
         // something or if we are not simulating
         if (!simulate && !pk_backend_is_online(backend)) {
-            pk_backend_job_error_code(m_job,
-                                      PK_ERROR_ENUM_NO_NETWORK,
-                                      "Cannot download packages whilst offline");
+            pk_backend_job_error_code(m_job, PK_ERROR_ENUM_NO_NETWORK, "Cannot download packages whilst offline");
             return false;
         }
     }
@@ -2489,19 +2616,14 @@ bool AptJob::installPackages(PkBitfield flags)
     /* Check for enough free space */
     struct statvfs Buf;
     string OutputDir = _config->FindDir("Dir::Cache::Archives");
-    if (statvfs(OutputDir.c_str(),&Buf) != 0) {
-        return _error->Errno("statvfs",
-                             "Couldn't determine free space in %s",
-                             OutputDir.c_str());
+    if (statvfs(OutputDir.c_str(), &Buf) != 0) {
+        return _error->Errno("statvfs", "Couldn't determine free space in %s", OutputDir.c_str());
     }
-    if (unsigned(Buf.f_bfree) < (FetchBytes - FetchPBytes)/Buf.f_bsize) {
-        struct statfs Stat;
-        if (statfs(OutputDir.c_str(), &Stat) != 0 ||
-                unsigned(Stat.f_type) != RAMFS_MAGIC) {
-            pk_backend_job_error_code(m_job,
-                                      PK_ERROR_ENUM_NO_SPACE_ON_DEVICE,
-                                      "You don't have enough free space in %s",
-                                      OutputDir.c_str());
+    if (unsigned(Buf.f_bfree) < (FetchBytes - FetchPBytes) / Buf.f_bsize) {
+        struct statfs st;
+        if (statfs(OutputDir.c_str(), &st) != 0 || unsigned(st.f_type) != RAMFS_MAGIC) {
+            pk_backend_job_error_code(
+                m_job, PK_ERROR_ENUM_NO_SPACE_ON_DEVICE, "You don't have enough free space in %s", OutputDir.c_str());
             return false;
         }
     }
@@ -2528,8 +2650,7 @@ bool AptJob::installPackages(PkBitfield flags)
     }
 
     // Download and check if we can continue
-    if (fetcher.Run() != pkgAcquire::Continue
-            && m_cancel == false) {
+    if (fetcher.Run() != pkgAcquire::Continue && m_cancel == false) {
         // We failed and we did not cancel
         show_errors(m_job, PK_ERROR_ENUM_PACKAGE_DOWNLOAD_FAILED);
         return false;
@@ -2563,7 +2684,7 @@ bool AptJob::installPackages(PkBitfield flags)
     pkgPackageManager::OrderResult res;
     res = PM->DoInstallPreFork();
     if (res == pkgPackageManager::Failed) {
-        g_warning ("Failed to prepare installation");
+        g_warning("Failed to prepare installation");
         show_errors(m_job, PK_ERROR_ENUM_PACKAGE_DOWNLOAD_FAILED);
         return false;
     }
@@ -2582,7 +2703,7 @@ bool AptJob::installPackages(PkBitfield flags)
     }
 
     if (m_child_pid == 0) {
-        //cout << "FORKED: installPackages(): DoInstall" << endl;
+        // cout << "FORKED: installPackages(): DoInstall" << endl;
 
         // ensure that this process dies with its parent
         prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -2692,8 +2813,8 @@ bool AptJob::installPackages(PkBitfield flags)
         std::stringstream ss(errorLogTail);
         std::string line;
         std::string shortErrorLog = "";
-        while(std::getline(ss, line, '\n')) {
-            if (g_str_has_prefix (line.c_str(), "E:"))
+        while (std::getline(ss, line, '\n')) {
+            if (g_str_has_prefix(line.c_str(), "E:"))
                 shortErrorLog.append("\n" + line);
         }
 
@@ -2701,16 +2822,18 @@ bool AptJob::installPackages(PkBitfield flags)
             if (errorLogTail.length() > 1200)
                 errorLogTail.erase(0, errorLogTail.length() - 1200);
             std::string logExcerpt = errorLogTail.substr(errorLogTail.find("\n") + 1, errorLogTail.length());
-            logExcerpt = logExcerpt.empty()? "No log generated. Check `/var/log/apt/term.log`!" : "\n" + logExcerpt;
-            pk_backend_job_error_code(m_job,
-                                      PK_ERROR_ENUM_TRANSACTION_ERROR,
-                                      "Error while running dpkg. Log excerpt: %s",
-                                       logExcerpt.c_str());
+            logExcerpt = logExcerpt.empty() ? "No log generated. Check `/var/log/apt/term.log`!" : "\n" + logExcerpt;
+            pk_backend_job_error_code(
+                m_job,
+                PK_ERROR_ENUM_TRANSACTION_ERROR,
+                "Error while running dpkg. Log excerpt: %s",
+                logExcerpt.c_str());
         } else {
-            pk_backend_job_error_code(m_job,
-                                      PK_ERROR_ENUM_TRANSACTION_ERROR,
-                                      "Error while running the transaction: %s",
-                                      shortErrorLog.c_str());
+            pk_backend_job_error_code(
+                m_job,
+                PK_ERROR_ENUM_TRANSACTION_ERROR,
+                "Error while running the transaction: %s",
+                shortErrorLog.c_str());
         }
         return false;
     }

@@ -44,10 +44,9 @@
 #include <packagekit-glib2/pk-enum.h>
 #include <packagekit-glib2/pk-package-id.h>
 #include <packagekit-glib2/pk-package-ids.h>
+#include <packagekit-glib2/pk-progress-private.h>
 
 static void     pk_client_finalize	(GObject     *object);
-
-#define PK_CLIENT_GET_PRIVATE(o) (G_TYPE_INSTANCE_GET_PRIVATE ((o), PK_TYPE_CLIENT, PkClientPrivate))
 
 #define PK_CLIENT_DBUS_METHOD_TIMEOUT	G_MAXINT /* ms */
 
@@ -59,12 +58,11 @@ static void     pk_client_finalize	(GObject     *object);
 struct _PkClientPrivate
 {
 	GDBusConnection		*connection;
-	GPtrArray		*calls;
+	GPtrArray		*calls;  /* (element-type PkClientState) (owned) */
 	PkControl		*control;
 	gchar			*locale;
 	gboolean		 background;
 	gboolean		 interactive;
-	gboolean		 idle;
 	gboolean		 details_with_deps_size;
 	guint			 cache_age;
 };
@@ -80,7 +78,10 @@ enum {
 	PROP_LAST
 };
 
-G_DEFINE_TYPE (PkClient, pk_client, G_TYPE_OBJECT)
+static GParamSpec *obj_properties[PROP_LAST] = { NULL, };
+
+G_DEFINE_TYPE_WITH_PRIVATE (PkClient, pk_client, G_TYPE_OBJECT)
+#define GET_PRIVATE(o) (pk_client_get_instance_private (o))
 
 #define PK_TYPE_CLIENT_STATE (pk_client_state_get_type ())
 
@@ -155,26 +156,27 @@ struct _PkClientState
 	gchar				*distro_id;
 	gchar				*transaction_id;
 	gchar				*value;
-	gpointer			 progress_user_data;
 	gpointer			 user_data;
 	guint				 number;
 	gulong				 cancellable_id;
 	GDBusProxy			*proxy;
-	GDBusProxy			*proxy_props;
 	GCancellable			*cancellable;
 	GCancellable			*cancellable_client;
 	GTask				*res;
 	PkBitfield			 filters;
-	PkClient			*client;
+	PkClient			*client;  /* (not nullable) (not owned) */
 	PkProgress			*progress;
-	PkProgressCallback		 progress_callback;
 	PkResults			*results;
 	PkRoleEnum			 role;
 	PkSigTypeEnum			 type;
 	PkUpgradeKindEnum		 upgrade_kind;
-	guint				 refcount;
+	gint				 remaining_files_to_copy;
 	PkClientHelper			*client_helper;
 	gboolean			 waiting_for_finished;
+
+	/* True if this PkClientState represents a peek at a transaction which
+	 * it doesn’t own, rather than being the owner of the transaction: */
+	gboolean			 querying_progress;
 };
 
 G_DEFINE_TYPE (PkClientState, pk_client_state, G_TYPE_OBJECT)
@@ -199,52 +201,53 @@ pk_client_state_unset_proxy (PkClientState *state)
 static void
 pk_client_state_remove (PkClient *client, PkClientState *state)
 {
-	gboolean is_idle;
-	g_ptr_array_remove (client->priv->calls, state);
+	PkClientPrivate *priv = GET_PRIVATE(client);
+	gboolean was_removed, is_idle;
+
+	was_removed = g_ptr_array_remove_fast (priv->calls, state);
+	g_debug ("%s: PkClientState %p %s removed from PkClient %p",
+		 G_STRFUNC, state, was_removed ? "was" : "was not", client);
+	/* state may have been finalised after this point */
 
 	/* has the idle state changed? */
-	is_idle = (client->priv->calls->len == 0);
-	if (is_idle != client->priv->idle) {
-		client->priv->idle = is_idle;
-		g_object_notify (G_OBJECT(client), "idle");
-	}
+	is_idle = (priv->calls->len == 0);
+	if (was_removed && is_idle)
+		g_object_notify_by_pspec (G_OBJECT (client), obj_properties[PROP_IDLE]);
 }
 
 /*
  * pk_client_state_finish:
- * @state: (transfer full): the #PkClientState
+ * @state: (transfer none): the #PkClientState
  * @error: (transfer full): the #GError
  **/
 static void
 pk_client_state_finish (PkClientState *state, GError *error)
 {
-	gboolean ret;
+	g_autoptr(PkClientState) state_owned = g_object_ref (state);
+	g_autoptr(GError) error_owned = g_steal_pointer (&error);
+
+	g_debug ("%s: PkClientState %p, error %p, PkClientState.res (GTask) %p",
+		 G_STRFUNC, state, error_owned, state->res);
 
 	if (state->res == NULL)
 		return;
 
+	/* Either have to have been successful, or have set an error */
+	g_assert (state->ret || error_owned != NULL);
+
 	/* force finished (if not already set) so clients can update the UI's */
-	if (state->progress != NULL) {
-		ret = pk_progress_set_status (state->progress, PK_STATUS_ENUM_FINISHED);
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_STATUS,
-						  state->progress_user_data);
-			state->progress_callback = NULL;
-		}
+	if (state->progress != NULL && !state->querying_progress) {
+		pk_progress_set_status (state->progress, PK_STATUS_ENUM_FINISHED);
 	}
 
 	pk_client_state_unset_proxy (state);
 
-	if (state->proxy_props != NULL)
-		g_object_unref (G_OBJECT (state->proxy_props));
-
 	if (state->ret) {
 		g_task_return_pointer (state->res,
-		                       g_object_ref (state->results),
+		                       state->querying_progress ? G_OBJECT (g_object_ref (state->progress)) : G_OBJECT (g_object_ref (state->results)),
 		                       g_object_unref);
 	} else {
-		g_task_return_error (state->res, error);
+		g_task_return_error (state->res, g_steal_pointer (&error_owned));
 	}
 
 	/* remove any socket file */
@@ -258,6 +261,7 @@ pk_client_state_finish (PkClientState *state, GError *error)
 
 	/* remove from list */
 	pk_client_state_remove (state->client, state);
+	/* `state_owned` may be the only strong ref to `state` remaining after this point */
 
 	/* mark the state as finished */
 	g_clear_object (&state->res);
@@ -301,7 +305,7 @@ pk_client_state_finalize (GObject *object)
 	g_clear_object (&state->results);
 	g_clear_object (&state->progress);
 	g_clear_object (&state->res);
-	g_object_unref (state->client);
+	state->client = NULL;
 
 	G_OBJECT_CLASS (pk_client_state_parent_class)->finalize (object);
 }
@@ -345,6 +349,8 @@ pk_client_cancel_cb (GObject *source_object,
 		if (state)
 			pk_client_state_finish (state, g_steal_pointer (&error));
 	}
+
+	/* wait for the response from the server to the Cancel() method */
 }
 
 static void
@@ -367,9 +373,14 @@ pk_client_cancellable_cancel_cb (GCancellable *cancellable,
 	if (state->proxy == NULL) {
 		g_autoptr(GError) local_error = NULL;
 
-		g_debug ("Cancelled, but no proxy, not sure what to do here");
-		local_error = g_error_new_literal (PK_CLIENT_ERROR, PK_CLIENT_ERROR_FAILED,
-						   "PackageKit transaction disappeared");
+		g_debug ("%s: Cancelled PkClientState %p, but no proxy",
+			 G_STRFUNC, state);
+
+		if (!g_cancellable_set_error_if_cancelled (cancellable, &local_error)) {
+			local_error = g_error_new_literal (PK_CLIENT_ERROR, PK_CLIENT_ERROR_FAILED,
+							   "PackageKit transaction disappeared");
+		}
+
 		pk_client_state_finish (state, g_steal_pointer (&local_error));
 		return;
 	}
@@ -383,6 +394,8 @@ pk_client_cancellable_cancel_cb (GCancellable *cancellable,
 			   NULL,
 			   pk_client_cancel_cb, pk_client_weak_ref_new (state));
 }
+
+static void pk_client_state_add (PkClient *client, PkClientState *state);
 
 static PkClientState *
 pk_client_state_new (PkClient *client,
@@ -398,9 +411,18 @@ pk_client_state_new (PkClient *client,
 	state->role = role;
 	state->cancellable = g_cancellable_new ();
 	state->res = g_task_new (client, state->cancellable, callback_ready, user_data);
-	state->client = g_object_ref (client);
+	state->client = client;
 	g_task_set_source_tag (state->res, source_tag);
 
+	g_debug ("%s: Created new PkClientState %p with PkClientState.res (GTask) %p for PkClient %p",
+		 G_STRFUNC, state, state->res, client);
+
+	/* track state */
+	pk_client_state_add (client, state);
+
+	/* Set up cancellation. If `cancellable` has already been cancelled,
+	 * this could result in pk_client_cancellable_cancel_cb() being called
+	 * synchronously. */
 	if (cancellable != NULL) {
 		state->cancellable_client = g_object_ref (cancellable);
 		state->cancellable_id = g_cancellable_connect (cancellable,
@@ -430,7 +452,7 @@ static void
 pk_client_get_property (GObject *object, guint prop_id, GValue *value, GParamSpec *pspec)
 {
 	PkClient *client = PK_CLIENT (object);
-	PkClientPrivate *priv = client->priv;
+	PkClientPrivate *priv = GET_PRIVATE(client);
 
 	switch (prop_id) {
 	case PROP_LOCALE:
@@ -443,7 +465,7 @@ pk_client_get_property (GObject *object, guint prop_id, GValue *value, GParamSpe
 		g_value_set_boolean (value, priv->interactive);
 		break;
 	case PROP_IDLE:
-		g_value_set_boolean (value, priv->idle);
+		g_value_set_boolean (value, pk_client_get_idle (client));
 		break;
 	case PROP_CACHE_AGE:
 		g_value_set_uint (value, priv->cache_age);
@@ -464,7 +486,7 @@ static void
 pk_client_set_property (GObject *object, guint prop_id, const GValue *value, GParamSpec *pspec)
 {
 	PkClient *client = PK_CLIENT (object);
-	PkClientPrivate *priv = client->priv;
+	PkClientPrivate *priv = GET_PRIVATE(client);
 
 	switch (prop_id) {
 	case PROP_LOCALE:
@@ -682,30 +704,19 @@ pk_client_set_property_value (PkClientState *state,
 			      const char *key,
 			      GVariant *value)
 {
-	gboolean ret;
 	const gchar *package_id;
 
 	/* role */
 	if (g_strcmp0 (key, "Role") == 0) {
-		ret = pk_progress_set_role (state->progress,
-					    g_variant_get_uint32 (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_ROLE,
-						  state->progress_user_data);
-		}
+		pk_progress_set_role (state->progress,
+				      g_variant_get_uint32 (value));
 		return;
 	}
 
 	/* status */
 	if (g_strcmp0 (key, "Status") == 0) {
-		ret = pk_progress_set_status (state->progress,
-					      g_variant_get_uint32 (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_STATUS,
-						  state->progress_user_data);
-		}
+		pk_progress_set_status (state->progress,
+				        g_variant_get_uint32 (value));
 		return;
 	}
 
@@ -713,136 +724,79 @@ pk_client_set_property_value (PkClientState *state,
 	if (g_strcmp0 (key, "LastPackage") == 0) {
 		package_id = g_variant_get_string (value, NULL);
 		/* check to see if it's been set yet */
-		ret = pk_package_id_check (package_id);
-		if (!ret)
+		if (!pk_package_id_check (package_id))
 			return;
-		ret = pk_progress_set_package_id (state->progress,
-						  package_id);
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_PACKAGE_ID,
-						  state->progress_user_data);
-		}
+		pk_progress_set_package_id (state->progress, package_id);
 		return;
 	}
 
 	/* percentage */
 	if (g_strcmp0 (key, "Percentage") == 0) {
-		ret = pk_progress_set_percentage (state->progress,
-						  pk_client_percentage_to_signed (g_variant_get_uint32 (value)));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_PERCENTAGE,
-						  state->progress_user_data);
-		}
+		pk_progress_set_percentage (state->progress,
+					    pk_client_percentage_to_signed (g_variant_get_uint32 (value)));
 		return;
 	}
 
 	/* allow-cancel */
 	if (g_strcmp0 (key, "AllowCancel") == 0) {
-		ret = pk_progress_set_allow_cancel (state->progress,
-						  g_variant_get_boolean (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_ALLOW_CANCEL,
-						  state->progress_user_data);
-		}
+		pk_progress_set_allow_cancel (state->progress,
+					      g_variant_get_boolean (value));
 		return;
 	}
 
 	/* caller-active */
 	if (g_strcmp0 (key, "CallerActive") == 0) {
-		ret = pk_progress_set_caller_active (state->progress,
-						  g_variant_get_boolean (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_CALLER_ACTIVE,
-						  state->progress_user_data);
-		}
+		pk_progress_set_caller_active (state->progress,
+					       g_variant_get_boolean (value));
 		return;
 	}
 
 	/* elapsed-time */
 	if (g_strcmp0 (key, "ElapsedTime") == 0) {
-		ret = pk_progress_set_elapsed_time (state->progress,
-						  g_variant_get_uint32 (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_ELAPSED_TIME,
-						  state->progress_user_data);
-		}
+		pk_progress_set_elapsed_time (state->progress,
+					      g_variant_get_uint32 (value));
 		return;
 	}
 
 	/* remaining-time */
 	if (g_strcmp0 (key, "RemainingTime") == 0) {
-		ret = pk_progress_set_elapsed_time (state->progress,
-						    g_variant_get_uint32 (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_REMAINING_TIME,
-						  state->progress_user_data);
-		}
+		pk_progress_set_remaining_time (state->progress,
+					        g_variant_get_uint32 (value));
 		return;
 	}
 
 	/* speed */
 	if (g_strcmp0 (key, "Speed") == 0) {
-		ret = pk_progress_set_speed (state->progress,
-					     g_variant_get_uint32 (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_SPEED,
-						  state->progress_user_data);
-		}
+		pk_progress_set_speed (state->progress,
+				       g_variant_get_uint32 (value));
 		return;
 	}
 
 	/* download-size-remaining */
 	if (g_strcmp0 (key, "DownloadSizeRemaining") == 0) {
-		ret = pk_progress_set_download_size_remaining (state->progress,
-							       g_variant_get_uint64 (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_DOWNLOAD_SIZE_REMAINING,
-						  state->progress_user_data);
-		}
+		pk_progress_set_download_size_remaining (state->progress,
+							 g_variant_get_uint64 (value));
 		return;
 	}
 
 	/* transaction-flags */
 	if (g_strcmp0 (key, "TransactionFlags") == 0) {
-		ret = pk_progress_set_transaction_flags (state->progress,
-							 g_variant_get_uint64 (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_TRANSACTION_FLAGS,
-						  state->progress_user_data);
-		}
+		pk_progress_set_transaction_flags (state->progress,
+						   g_variant_get_uint64 (value));
 		return;
 	}
 
 	/* uid */
 	if (g_strcmp0 (key, "Uid") == 0) {
-		ret = pk_progress_set_uid (state->progress,
-						  g_variant_get_uint32 (value));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_UID,
-						  state->progress_user_data);
-		}
+		pk_progress_set_uid (state->progress,
+				     g_variant_get_uint32 (value));
 		return;
 	}
 
 	/* sender */
 	if (g_strcmp0 (key, "Sender") == 0) {
-		ret = pk_progress_set_sender (state->progress,
-						  g_variant_get_string (value, NULL));
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_SENDER,
-						  state->progress_user_data);
-		}
+		pk_progress_set_sender (state->progress,
+					g_variant_get_string (value, NULL));
 		return;
 	}
 
@@ -855,16 +809,19 @@ pk_client_set_property_value (PkClientState *state,
 static void
 pk_client_state_add (PkClient *client, PkClientState *state)
 {
-	gboolean is_idle;
+	PkClientPrivate *priv = GET_PRIVATE(client);
+	gboolean was_idle;
 
-	g_ptr_array_add (client->priv->calls, state);
+	g_debug ("%s: adding PkClientState %p to PkClient %p",
+		 G_STRFUNC, state, client);
+
+	was_idle = pk_client_get_idle (client);
+
+	g_ptr_array_add (priv->calls, g_object_ref (state));
 
 	/* has the idle state changed? */
-	is_idle = (client->priv->calls->len == 0);
-	if (is_idle != client->priv->idle) {
-		client->priv->idle = is_idle;
-		g_object_notify (G_OBJECT(client), "idle");
-	}
+	if (was_idle)
+		g_object_notify_by_pspec (G_OBJECT (client), obj_properties[PROP_IDLE]);
 }
 
 /*
@@ -905,7 +862,6 @@ pk_client_signal_package (PkClientState *state,
 			  const gchar *package_id,
 			  const gchar *summary)
 {
-	gboolean ret;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(PkPackage) package = NULL;
 
@@ -932,8 +888,7 @@ pk_client_signal_package (PkClientState *state,
 	case PK_INFO_ENUM_DOWNLOADING:
 	case PK_INFO_ENUM_UPDATING:
 	case PK_INFO_ENUM_INSTALLING:
-    case PK_INFO_ENUM_REMOVING:
-	case PK_INFO_ENUM_PURGING:
+	case PK_INFO_ENUM_REMOVING:
 	case PK_INFO_ENUM_CLEANUP:
 	case PK_INFO_ENUM_OBSOLETING:
 	case PK_INFO_ENUM_REINSTALLING:
@@ -941,18 +896,8 @@ pk_client_signal_package (PkClientState *state,
 	case PK_INFO_ENUM_PREPARING:
 	case PK_INFO_ENUM_DECOMPRESSING:
 	case PK_INFO_ENUM_FINISHED:
-		ret = pk_progress_set_package_id (state->progress, package_id);
-		if (state->progress_callback != NULL && ret) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_PACKAGE_ID,
-						  state->progress_user_data);
-		}
-		ret = pk_progress_set_package (state->progress, package);
-		if (state->progress_callback != NULL && ret) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_PACKAGE,
-						  state->progress_user_data);
-		}
+		pk_progress_set_package_id (state->progress, package_id);
+		pk_progress_set_package (state->progress, package);
 		break;
 	default:
 		break;
@@ -974,10 +919,6 @@ pk_client_copy_finished_remove_old_files (PkClientState *state)
 
 	/* get the data */
 	array = pk_results_get_files_array (state->results);
-	if (array == NULL) {
-		g_warning ("internal error, no files in array");
-		return;
-	}
 
 	/* remove any without dest path */
 	for (i = 0; i < array->len; ) {
@@ -997,10 +938,11 @@ pk_client_copy_finished_remove_old_files (PkClientState *state)
  * pk_client_copy_downloaded_finished_cb:
  */
 static void
-pk_client_copy_downloaded_finished_cb (GFile *file, GAsyncResult *res, PkClientState *state)
+pk_client_copy_downloaded_finished_cb (GFile *file, GAsyncResult *res, gpointer user_data)
 {
 	g_autofree gchar *path = NULL;
 	g_autoptr(GError) error = NULL;
+	g_autoptr(PkClientState) state = user_data;
 
 	/* debug */
 	path = g_file_get_path (file);
@@ -1013,7 +955,7 @@ pk_client_copy_downloaded_finished_cb (GFile *file, GAsyncResult *res, PkClientS
 	}
 
 	/* no more copies pending? */
-	if (--state->refcount == 0) {
+	if (g_atomic_int_dec_and_test (&state->remaining_files_to_copy)) {
 		pk_client_copy_finished_remove_old_files (state);
 		state->ret = TRUE;
 		pk_client_state_finish (state, NULL);
@@ -1026,28 +968,17 @@ pk_client_copy_downloaded_finished_cb (GFile *file, GAsyncResult *res, PkClientS
 static void
 pk_client_copy_progress_cb (goffset current_num_bytes, goffset total_num_bytes, PkClientState *state)
 {
-	gboolean ret;
 	gint percentage = -1;
 
 	/* save status */
-	ret = pk_progress_set_status (state->progress, PK_STATUS_ENUM_COPY_FILES);
-	if (state->progress_callback != NULL && ret) {
-		state->progress_callback (state->progress,
-					  PK_PROGRESS_TYPE_STATUS,
-					  state->progress_user_data);
-	}
+	pk_progress_set_status (state->progress, PK_STATUS_ENUM_COPY_FILES);
 
 	/* calculate percentage */
 	if (total_num_bytes > 0)
 		percentage = 100 * current_num_bytes / total_num_bytes;
 
 	/* save percentage */
-	ret = pk_progress_set_percentage (state->progress, percentage);
-	if (state->progress_callback != NULL && ret) {
-		state->progress_callback (state->progress,
-					  PK_PROGRESS_TYPE_PERCENTAGE,
-					  state->progress_user_data);
-	}
+	pk_progress_set_percentage (state->progress, percentage);
 }
 
 /*
@@ -1083,7 +1014,7 @@ pk_client_copy_downloaded_file (PkClientState *state, const gchar *package_id, c
 	g_file_copy_async (source, destination, G_FILE_COPY_OVERWRITE,
 			   G_PRIORITY_DEFAULT, state->cancellable,
 			   (GFileProgressCallback) pk_client_copy_progress_cb, state,
-			   (GAsyncReadyCallback) pk_client_copy_downloaded_finished_cb, state);
+			   (GAsyncReadyCallback) pk_client_copy_downloaded_finished_cb, g_object_ref (state));
 
 	/* Add the result (as a GStrv) to the results set */
 	files = g_strsplit (path, ",", -1);
@@ -1103,6 +1034,8 @@ pk_client_copy_downloaded_file (PkClientState *state, const gchar *package_id, c
  * We have to copy the files from the temporary directory into the user-specified
  * directory. There should only be one file for each package, although this is
  * not encoded in the spec.
+ *
+ * This will eventually call pk_client_state_finish() on `state`.
  */
 static void
 pk_client_copy_downloaded (PkClientState *state)
@@ -1111,32 +1044,26 @@ pk_client_copy_downloaded (PkClientState *state)
 	guint j;
 	guint len;
 	PkFiles *item;
-	gboolean ret;
 	g_autoptr(GPtrArray) array = NULL;
+	unsigned int n_files_to_copy;
 
 	/* get data */
 	array = pk_results_get_files_array (state->results);
-	if (array == NULL) {
-		g_warning ("internal error, no files in array");
-		return;
-	}
 
 	/* get the number of files to copy */
+	n_files_to_copy = 0;
 	for (i = 0; i < array->len; i++) {
 		item = g_ptr_array_index (array, i);
-		state->refcount += g_strv_length (pk_files_get_files (item));
+		n_files_to_copy += g_strv_length (pk_files_get_files (item));
 	}
+
+	g_atomic_int_set (&state->remaining_files_to_copy, n_files_to_copy);
 
 	/* get a cached value, as pk_client_copy_downloaded_file() adds items */
 	len = array->len;
 
 	/* save percentage */
-	ret = pk_progress_set_percentage (state->progress, -1);
-	if (state->progress_callback != NULL && ret) {
-		state->progress_callback (state->progress,
-					  PK_PROGRESS_TYPE_PERCENTAGE,
-					  state->progress_user_data);
-	}
+	pk_progress_set_percentage (state->progress, -1);
 
 	/* do the copies pipelined */
 	for (i = 0; i < len; i++) {
@@ -1148,6 +1075,12 @@ pk_client_copy_downloaded (PkClientState *state)
 							pk_files_get_package_id (item),
 							files[j]);
 		}
+	}
+
+	/* Were there actually any files to copy? */
+	if (n_files_to_copy == 0) {
+		state->ret = TRUE;
+		pk_client_state_finish (state, NULL);
 	}
 }
 
@@ -1187,7 +1120,8 @@ pk_client_signal_finished (PkClientState *state,
 		return;
 	}
 
-	/* do we have to copy results? */
+	/* do we have to copy results? If so, this will eventually call
+	 * pk_client_state_finish() for us. */
 	if (state->role == PK_ROLE_ENUM_DOWNLOAD_PACKAGES &&
 	    state->directory != NULL &&
 	    exit_enum != PK_EXIT_ENUM_CANCELLED) {
@@ -1266,7 +1200,6 @@ pk_client_signal_cb (GDBusProxy *proxy,
 	g_autoptr(PkClientState) state = g_weak_ref_get (weak_ref);
 	gchar *tmp_str[12];
 	gboolean tmp_bool;
-	gboolean ret;
 	guint tmp_uint;
 	guint tmp_uint2;
 	guint tmp_uint3;
@@ -1275,13 +1208,16 @@ pk_client_signal_cb (GDBusProxy *proxy,
 		return;
 
 	if (g_strcmp0 (signal_name, "Finished") == 0) {
-		g_variant_get (parameters,
-			       "(uu)",
-			       &tmp_uint2,
-			       &tmp_uint);
-		pk_client_signal_finished (state,
-					   tmp_uint2,
-					   tmp_uint);
+		if (state->waiting_for_finished) {
+			g_variant_get (parameters,
+				       "(uu)",
+				       &tmp_uint2,
+				       &tmp_uint);
+			/* this will call pk_client_state_finish(): */
+			pk_client_signal_finished (state,
+						   tmp_uint2,
+						   tmp_uint);
+		}
 		return;
 	}
 	if (g_strcmp0 (signal_name, "Package") == 0) {
@@ -1602,23 +1538,17 @@ pk_client_signal_cb (GDBusProxy *proxy,
 			      "percentage", tmp_uint2,
 			      "transaction-id", state->transaction_id,
 			      NULL);
-		ret = pk_progress_set_item_progress (state->progress,
-						     item);
-		if (ret && state->progress_callback != NULL) {
-			state->progress_callback (state->progress,
-						  PK_PROGRESS_TYPE_ITEM_PROGRESS,
-						  state->progress_user_data);
-		}
+		pk_progress_set_item_progress (state->progress, item);
 		return;
 	}
 	if (g_strcmp0 (signal_name, "Destroy") == 0) {
 		g_autoptr(GError) local_error = NULL;
 
-		if (state->waiting_for_finished)
+		if (state->waiting_for_finished) {
 			local_error = g_error_new_literal (PK_CLIENT_ERROR, PK_CLIENT_ERROR_FAILED,
 							   "PackageKit transaction disappeared");
-
-		pk_client_state_finish (state, g_steal_pointer (&local_error));
+			pk_client_state_finish (state, g_steal_pointer (&local_error));
+		}
 		return;
 	}
 }
@@ -1700,9 +1630,8 @@ pk_client_method_cb (GObject *source_object,
 		return;
 	}
 
-	/* wait for ::Finished() or notify::g-name-owner (if the daemon disappears) */
+	/* wait for ::Finished() or ::Destroy() or notify::g-name-owner (if the daemon disappears) */
 	state->waiting_for_finished = TRUE;
-	g_object_ref (state);
 }
 
 /*
@@ -1711,16 +1640,9 @@ pk_client_method_cb (GObject *source_object,
 static void
 pk_client_set_role (PkClientState *state, PkRoleEnum role)
 {
-	gboolean ret;
 	pk_progress_set_transaction_flags (state->progress,
 					   state->transaction_flags);
-	ret = pk_progress_set_role (state->progress, role);
-	if (ret && state->progress_callback != NULL) {
-		state->progress_callback (state->progress,
-					  PK_PROGRESS_TYPE_ROLE,
-					  state->progress_user_data);
-	}
-	return;
+	pk_progress_set_role (state->progress, role);
 }
 
 /*
@@ -1977,21 +1899,6 @@ pk_client_set_hints_cb (GObject *source_object,
 		g_object_set (state->results,
 			      "inputs", g_strv_length (state->package_ids),
 			      NULL);
-    } else if (state->role == PK_ROLE_ENUM_PURGE_PACKAGES) {
-        g_dbus_proxy_call (state->proxy, "PurgePackages",
-                   g_variant_new ("(t^a&sbb)",
-                          state->transaction_flags,
-                          state->package_ids,
-                          state->allow_deps,
-                          state->autoremove),
-                   G_DBUS_CALL_FLAGS_NONE,
-                   PK_CLIENT_DBUS_METHOD_TIMEOUT,
-                   state->cancellable,
-                   pk_client_method_cb,
-                   g_object_ref (state));
-        g_object_set (state->results,
-                  "inputs", g_strv_length (state->package_ids),
-                  NULL);
 	} else if (state->role == PK_ROLE_ENUM_REFRESH_CACHE) {
 		g_dbus_proxy_call (state->proxy, "RefreshCache",
 				   g_variant_new ("(b)",
@@ -2175,6 +2082,9 @@ pk_client_create_helper_argv_envp (gchar ***argv,
 	const gchar *wayland_display;
 	const gchar *xauthority;
 	const gchar *term;
+	const gchar *desktop;
+	const gchar *lang;
+	const gchar *language;
 	gboolean ret;
 	guint envpi = 0;
 	gchar **envp;
@@ -2189,7 +2099,7 @@ pk_client_create_helper_argv_envp (gchar ***argv,
 	*argv = g_new0 (gchar *, 2);
 	*argv[0] = g_strdup ("/usr/bin/debconf-communicate");
 
-	*envp_out = g_new0 (gchar *, 11);
+	*envp_out = g_new0 (gchar *, 16);
 	envp = *envp_out;
 	envp[envpi++] = g_strdup ("DEBCONF_DB_REPLACE=configdb");
 	envp[envpi++] = g_strdup ("DEBCONF_DB_OVERRIDE=Pipe{infd:none outfd:none}");
@@ -2217,12 +2127,29 @@ pk_client_create_helper_argv_envp (gchar ***argv,
 		envp[envpi++] = g_strdup_printf ("WAYLAND_DISPLAY=%s", wayland_display);
 		envp[envpi++] = g_strdup_printf ("XDG_RUNTIME_DIR=%s", g_get_user_runtime_dir ());
 	}
+
+	desktop = g_getenv ("XDG_SESSION_DESKTOP");
 	if (display != NULL || wayland_display != NULL) {
-		if (g_strcmp0 (g_getenv ("KDE_FULL_SESSION"), "true") == 0)
+		if (g_strcmp0 (desktop, "KDE") == 0 ||
+			g_strcmp0 (g_getenv ("KDE_FULL_SESSION"), "true") == 0)
 			dialog = "kde";
 		else
 			dialog = "gnome";
 	}
+
+	if (desktop != NULL)
+		envp[envpi++] = g_strdup_printf ("XDG_SESSION_DESKTOP=%s", desktop);
+
+	/* some Qt-based helpers need a config directory */
+	envp[envpi++] = g_strdup_printf ("XDG_CONFIG_HOME=%s/config", g_get_user_runtime_dir ());
+
+	/* forward locale */
+	lang = g_getenv ("LANG");
+	if (lang != NULL)
+		envp[envpi++] = g_strdup_printf ("LANG=%s", lang);
+	language = g_getenv ("LANGUAGE");;
+	if (language != NULL)
+		envp[envpi++] = g_strdup_printf ("LANGUAGE=%s", language);
 
 	/* indicate a prefered frontend */
 	if (dialog != NULL) {
@@ -2303,6 +2230,7 @@ pk_client_get_proxy_cb (GObject *object,
 	g_autoptr(PkClientState) state = PK_CLIENT_STATE (g_steal_pointer (&user_data));
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GPtrArray) array = NULL;
+	PkClientPrivate *priv = pk_client_get_instance_private (state->client);
 
 	state->proxy = g_dbus_proxy_new_for_bus_finish (res, &error);
 	if (state->proxy == NULL)
@@ -2315,29 +2243,28 @@ pk_client_get_proxy_cb (GObject *object,
 	array = g_ptr_array_new_with_free_func (g_free);
 
 	/* locale */
-	if (state->client->priv->locale != NULL) {
-		hint = g_strdup_printf ("locale=%s", state->client->priv->locale);
+	if (priv->locale != NULL) {
+		hint = g_strdup_printf ("locale=%s", priv->locale);
 		g_ptr_array_add (array, hint);
 	}
 
 	/* background */
 	hint = g_strdup_printf ("background=%s",
-				pk_client_bool_to_string (state->client->priv->background));
+				pk_client_bool_to_string (priv->background));
 	g_ptr_array_add (array, hint);
 
 	/* interactive */
 	hint = g_strdup_printf ("interactive=%s",
-				pk_client_bool_to_string (state->client->priv->interactive));
+				pk_client_bool_to_string (priv->interactive));
 	g_ptr_array_add (array, hint);
 
-	if (state->client->priv->details_with_deps_size &&
+	if (priv->details_with_deps_size &&
 	    state->role == PK_ROLE_ENUM_GET_DETAILS)
 		g_ptr_array_add (array, g_strdup ("details-with-deps-size=true"));
 
 	/* cache-age */
-	if (state->client->priv->cache_age > 0) {
-		hint = g_strdup_printf ("cache-age=%u",
-					state->client->priv->cache_age);
+	if (priv->cache_age > 0) {
+		hint = g_strdup_printf ("cache-age=%u", priv->cache_age);
 		g_ptr_array_add (array, hint);
 	}
 
@@ -2347,8 +2274,7 @@ pk_client_get_proxy_cb (GObject *object,
 	/* create socket for roles that need interaction */
 	if (state->role == PK_ROLE_ENUM_INSTALL_FILES ||
 	    state->role == PK_ROLE_ENUM_INSTALL_PACKAGES ||
-        state->role == PK_ROLE_ENUM_REMOVE_PACKAGES ||
-	    state->role == PK_ROLE_ENUM_PURGE_PACKAGES ||
+	    state->role == PK_ROLE_ENUM_REMOVE_PACKAGES ||
 	    state->role == PK_ROLE_ENUM_UPDATE_PACKAGES) {
 		hint = pk_client_create_helper_socket (state);
 		if (hint != NULL)
@@ -2365,9 +2291,6 @@ pk_client_get_proxy_cb (GObject *object,
 			   state->cancellable,
 			   pk_client_set_hints_cb,
 			   g_object_ref (state));
-
-	/* track state */
-	g_ptr_array_add (state->client->priv->calls, state);
 }
 
 /*
@@ -2423,7 +2346,7 @@ pk_client_generic_finish (PkClient *client, GAsyncResult *res, GError **error)
 }
 
 /**
- * pk_client_resolve_async:
+ * pk_client_resolve_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @packages: (array zero-terminated=1): an array of package names to resolve, e.g. "gnome-system-tools"
@@ -2444,6 +2367,7 @@ pk_client_resolve_async (PkClient *client, PkBitfield filters, gchar **packages,
 			 PkProgressCallback progress_callback, gpointer progress_user_data,
 			 GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2455,13 +2379,10 @@ pk_client_resolve_async (PkClient *client, PkBitfield filters, gchar **packages,
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_resolve_async, PK_ROLE_ENUM_RESOLVE, cancellable);
 	state->filters = filters;
 	state->package_ids = g_strdupv (packages);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2470,14 +2391,14 @@ pk_client_resolve_async (PkClient *client, PkBitfield filters, gchar **packages,
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_search_names_async:
+ * pk_client_search_names_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @values: (array zero-terminated=1): free text to search for, for instance, "power"
@@ -2497,6 +2418,7 @@ pk_client_search_names_async (PkClient *client, PkBitfield filters, gchar **valu
 			     PkProgressCallback progress_callback, gpointer progress_user_data,
 			     GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2508,13 +2430,10 @@ pk_client_search_names_async (PkClient *client, PkBitfield filters, gchar **valu
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_search_names_async, PK_ROLE_ENUM_SEARCH_NAME, cancellable);
 	state->filters = filters;
 	state->search = g_strdupv (values);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2523,14 +2442,14 @@ pk_client_search_names_async (PkClient *client, PkBitfield filters, gchar **valu
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_search_details_async:
+ * pk_client_search_details_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @values: (array zero-terminated=1): free text to search for, for instance, "power"
@@ -2551,6 +2470,7 @@ pk_client_search_details_async (PkClient *client, PkBitfield filters, gchar **va
 				PkProgressCallback progress_callback, gpointer progress_user_data,
 				GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2562,13 +2482,10 @@ pk_client_search_details_async (PkClient *client, PkBitfield filters, gchar **va
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_search_details_async, PK_ROLE_ENUM_SEARCH_DETAILS, cancellable);
 	state->filters = filters;
 	state->search = g_strdupv (values);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2577,14 +2494,14 @@ pk_client_search_details_async (PkClient *client, PkBitfield filters, gchar **va
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_search_groups_async:
+ * pk_client_search_groups_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @values: (array zero-terminated=1): a group enum to search for, for instance, "system-tools"
@@ -2603,6 +2520,7 @@ pk_client_search_groups_async (PkClient *client, PkBitfield filters, gchar **val
 			      PkProgressCallback progress_callback, gpointer progress_user_data,
 			      GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2614,13 +2532,10 @@ pk_client_search_groups_async (PkClient *client, PkBitfield filters, gchar **val
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_search_groups_async, PK_ROLE_ENUM_SEARCH_GROUP, cancellable);
 	state->filters = filters;
 	state->search = g_strdupv (values);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2629,14 +2544,14 @@ pk_client_search_groups_async (PkClient *client, PkBitfield filters, gchar **val
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_search_files_async:
+ * pk_client_search_files_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @values: (array zero-terminated=1): file to search for, for instance, "/sbin/service"
@@ -2655,6 +2570,7 @@ pk_client_search_files_async (PkClient *client, PkBitfield filters, gchar **valu
 			     PkProgressCallback progress_callback, gpointer progress_user_data,
 			     GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2666,13 +2582,10 @@ pk_client_search_files_async (PkClient *client, PkBitfield filters, gchar **valu
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_search_files_async, PK_ROLE_ENUM_SEARCH_FILE, cancellable);
 	state->filters = filters;
 	state->search = g_strdupv (values);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2681,14 +2594,14 @@ pk_client_search_files_async (PkClient *client, PkBitfield filters, gchar **valu
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_details_async:
+ * pk_client_get_details_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
  * @cancellable: a #GCancellable or %NULL
@@ -2707,6 +2620,7 @@ pk_client_get_details_async (PkClient *client, gchar **package_ids, GCancellable
 			     PkProgressCallback progress_callback, gpointer progress_user_data,
 			     GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2718,13 +2632,10 @@ pk_client_get_details_async (PkClient *client, gchar **package_ids, GCancellable
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_details_async, PK_ROLE_ENUM_GET_DETAILS, cancellable);
 	state->package_ids = g_strdupv (package_ids);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2733,14 +2644,14 @@ pk_client_get_details_async (PkClient *client, gchar **package_ids, GCancellable
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_details_local_async:
+ * pk_client_get_details_local_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @files: (array zero-terminated=1): a null terminated array of filenames
  * @cancellable: a #GCancellable or %NULL
@@ -2759,6 +2670,7 @@ pk_client_get_details_local_async (PkClient *client, gchar **files, GCancellable
 				   PkProgressCallback progress_callback, gpointer progress_user_data,
 				   GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2769,9 +2681,8 @@ pk_client_get_details_local_async (PkClient *client, gchar **files, GCancellable
 
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_details_local_async, PK_ROLE_ENUM_GET_DETAILS_LOCAL, cancellable);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
+
 	state->files = pk_client_convert_real_paths (files, &error);
 	if (state->files == NULL) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
@@ -2779,8 +2690,7 @@ pk_client_get_details_local_async (PkClient *client, gchar **files, GCancellable
 	}
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2789,14 +2699,14 @@ pk_client_get_details_local_async (PkClient *client, gchar **files, GCancellable
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_files_local_async:
+ * pk_client_get_files_local_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @files: (array zero-terminated=1): a null terminated array of filenames
  * @cancellable: a #GCancellable or %NULL
@@ -2815,6 +2725,7 @@ pk_client_get_files_local_async (PkClient *client, gchar **files, GCancellable *
 				 PkProgressCallback progress_callback, gpointer progress_user_data,
 				 GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2825,9 +2736,7 @@ pk_client_get_files_local_async (PkClient *client, gchar **files, GCancellable *
 
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_files_local_async, PK_ROLE_ENUM_GET_FILES_LOCAL, cancellable);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 	state->files = pk_client_convert_real_paths (files, &error);
 	if (state->files == NULL) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
@@ -2835,8 +2744,7 @@ pk_client_get_files_local_async (PkClient *client, gchar **files, GCancellable *
 	}
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2845,14 +2753,14 @@ pk_client_get_files_local_async (PkClient *client, gchar **files, GCancellable *
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_update_detail_async:
+ * pk_client_get_update_detail_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
  * @cancellable: a #GCancellable or %NULL
@@ -2871,6 +2779,7 @@ pk_client_get_update_detail_async (PkClient *client, gchar **package_ids, GCance
 				   PkProgressCallback progress_callback, gpointer progress_user_data,
 				   GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2882,13 +2791,10 @@ pk_client_get_update_detail_async (PkClient *client, gchar **package_ids, GCance
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_update_detail_async, PK_ROLE_ENUM_GET_UPDATE_DETAIL, cancellable);
 	state->package_ids = g_strdupv (package_ids);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2897,14 +2803,14 @@ pk_client_get_update_detail_async (PkClient *client, gchar **package_ids, GCance
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_download_packages_async:
+ * pk_client_download_packages_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
  * @directory: the location where packages are to be downloaded
@@ -2923,6 +2829,7 @@ pk_client_download_packages_async (PkClient *client, gchar **package_ids, const 
 				   PkProgressCallback progress_callback, gpointer progress_user_data,
 				   GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2935,13 +2842,10 @@ pk_client_download_packages_async (PkClient *client, gchar **package_ids, const 
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_download_packages_async, PK_ROLE_ENUM_DOWNLOAD_PACKAGES, cancellable);
 	state->package_ids = g_strdupv (package_ids);
 	state->directory = g_strdup (directory);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -2950,14 +2854,14 @@ pk_client_download_packages_async (PkClient *client, gchar **package_ids, const 
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_updates_async:
+ * pk_client_get_updates_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_DEVELOPMENT or %PK_FILTER_ENUM_NONE
  * @cancellable: a #GCancellable or %NULL
@@ -2975,6 +2879,7 @@ pk_client_get_updates_async (PkClient *client, PkBitfield filters, GCancellable 
 			     PkProgressCallback progress_callback, gpointer progress_user_data,
 			     GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -2985,13 +2890,10 @@ pk_client_get_updates_async (PkClient *client, PkBitfield filters, GCancellable 
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_updates_async, PK_ROLE_ENUM_GET_UPDATES, cancellable);
 	state->filters = filters;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3000,14 +2902,14 @@ pk_client_get_updates_async (PkClient *client, PkBitfield filters, GCancellable 
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_old_transactions_async:
+ * pk_client_get_old_transactions_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @number: the number of past transactions to return, or 0 for all
  * @cancellable: a #GCancellable or %NULL
@@ -3025,6 +2927,7 @@ pk_client_get_old_transactions_async (PkClient *client, guint number, GCancellab
 			     PkProgressCallback progress_callback, gpointer progress_user_data,
 			     GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3035,13 +2938,10 @@ pk_client_get_old_transactions_async (PkClient *client, guint number, GCancellab
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_old_transactions_async, PK_ROLE_ENUM_GET_OLD_TRANSACTIONS, cancellable);
 	state->number = number;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3050,14 +2950,14 @@ pk_client_get_old_transactions_async (PkClient *client, guint number, GCancellab
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_depends_on_async:
+ * pk_client_depends_on_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
@@ -3077,6 +2977,7 @@ pk_client_depends_on_async (PkClient *client, PkBitfield filters, gchar **packag
 			     PkProgressCallback progress_callback, gpointer progress_user_data,
 			     GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3090,13 +2991,10 @@ pk_client_depends_on_async (PkClient *client, PkBitfield filters, gchar **packag
 	state->filters = filters;
 	state->recursive = recursive;
 	state->package_ids = g_strdupv (package_ids);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3105,14 +3003,14 @@ pk_client_depends_on_async (PkClient *client, PkBitfield filters, gchar **packag
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_packages_async:
+ * pk_client_get_packages_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @cancellable: a #GCancellable or %NULL
@@ -3130,6 +3028,7 @@ pk_client_get_packages_async (PkClient *client, PkBitfield filters, GCancellable
 			      PkProgressCallback progress_callback, gpointer progress_user_data,
 			      GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3140,13 +3039,10 @@ pk_client_get_packages_async (PkClient *client, PkBitfield filters, GCancellable
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_packages_async, PK_ROLE_ENUM_GET_PACKAGES, cancellable);
 	state->filters = filters;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3155,14 +3051,14 @@ pk_client_get_packages_async (PkClient *client, PkBitfield filters, GCancellable
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_required_by_async:
+ * pk_client_required_by_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
@@ -3182,6 +3078,7 @@ pk_client_required_by_async (PkClient *client, PkBitfield filters, gchar **packa
 			      PkProgressCallback progress_callback, gpointer progress_user_data,
 			      GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3195,13 +3092,10 @@ pk_client_required_by_async (PkClient *client, PkBitfield filters, gchar **packa
 	state->recursive = recursive;
 	state->filters = filters;
 	state->package_ids = g_strdupv (package_ids);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3210,14 +3104,14 @@ pk_client_required_by_async (PkClient *client, PkBitfield filters, gchar **packa
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_what_provides_async:
+ * pk_client_what_provides_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_GUI | %PK_FILTER_ENUM_FREE or %PK_FILTER_ENUM_NONE
  * @values: (array zero-terminated=1): a search term such as "sound/mp3"
@@ -3241,6 +3135,7 @@ pk_client_what_provides_async (PkClient *client,
 			       PkProgressCallback progress_callback, gpointer progress_user_data,
 			       GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3252,13 +3147,10 @@ pk_client_what_provides_async (PkClient *client,
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_what_provides_async, PK_ROLE_ENUM_WHAT_PROVIDES, cancellable);
 	state->filters = filters;
 	state->search = g_strdupv (values);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3267,14 +3159,14 @@ pk_client_what_provides_async (PkClient *client,
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_distro_upgrades_async:
+ * pk_client_get_distro_upgrades_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @cancellable: a #GCancellable or %NULL
  * @progress_callback: (scope notified): the function to run when the progress changes
@@ -3292,6 +3184,7 @@ pk_client_get_distro_upgrades_async (PkClient *client, GCancellable *cancellable
 				     PkProgressCallback progress_callback, gpointer progress_user_data,
 				     GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3301,13 +3194,10 @@ pk_client_get_distro_upgrades_async (PkClient *client, GCancellable *cancellable
 
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_distro_upgrades_async, PK_ROLE_ENUM_GET_DISTRO_UPGRADES, cancellable);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3316,14 +3206,14 @@ pk_client_get_distro_upgrades_async (PkClient *client, GCancellable *cancellable
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_files_async:
+ * pk_client_get_files_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
  * @cancellable: a #GCancellable or %NULL
@@ -3341,6 +3231,7 @@ pk_client_get_files_async (PkClient *client, gchar **package_ids, GCancellable *
 			   PkProgressCallback progress_callback, gpointer progress_user_data,
 			   GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3352,13 +3243,10 @@ pk_client_get_files_async (PkClient *client, gchar **package_ids, GCancellable *
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_files_async, PK_ROLE_ENUM_GET_FILES, cancellable);
 	state->package_ids = g_strdupv (package_ids);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3367,14 +3255,14 @@ pk_client_get_files_async (PkClient *client, gchar **package_ids, GCancellable *
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_categories_async:
+ * pk_client_get_categories_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @cancellable: a #GCancellable or %NULL
  * @progress_callback: (scope notified): the function to run when the progress changes
@@ -3391,6 +3279,7 @@ pk_client_get_categories_async (PkClient *client, GCancellable *cancellable,
 				PkProgressCallback progress_callback, gpointer progress_user_data,
 				GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3400,13 +3289,10 @@ pk_client_get_categories_async (PkClient *client, GCancellable *cancellable,
 
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_categories_async, PK_ROLE_ENUM_GET_CATEGORIES, cancellable);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3415,14 +3301,14 @@ pk_client_get_categories_async (PkClient *client, GCancellable *cancellable,
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_remove_packages_async:
+ * pk_client_remove_packages_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @transaction_flags: a transaction type bitfield
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
@@ -3452,6 +3338,7 @@ pk_client_remove_packages_async (PkClient *client,
 				 GAsyncReadyCallback callback_ready,
 				 gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3466,13 +3353,10 @@ pk_client_remove_packages_async (PkClient *client,
 	state->allow_deps = allow_deps;
 	state->autoremove = autoremove;
 	state->package_ids = g_strdupv (package_ids);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3481,80 +3365,14 @@ pk_client_remove_packages_async (PkClient *client,
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_purge_packages_async:
- * @client: a valid #PkClient instance
- * @transaction_flags: a transaction type bitfield
- * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
- * @allow_deps: if other dependent packages are allowed to be removed from the computer
- * @autoremove: if other packages installed at the same time should be tried to remove
- * @cancellable: a #GCancellable or %NULL
- * @progress_callback: (scope notified): the function to run when the progress changes
- * @progress_user_data: data to pass to @progress_callback
- * @callback_ready: the function to run on completion
- * @user_data: the data to pass to @callback_ready
- *
- * Remove a package (optionally with dependancies), as well as any configuration files, from the system.
- * If @allow_deps is set to %FALSE, and other packages would have to be removed,
- * then the transaction would fail.
- *
- * Since: 0.8.1
- **/
-void
-pk_client_purge_packages_async (PkClient *client,
-                 PkBitfield transaction_flags,
-                 gchar **package_ids,
-                 gboolean allow_deps,
-                 gboolean autoremove,
-                 GCancellable *cancellable,
-                 PkProgressCallback progress_callback,
-                 gpointer progress_user_data,
-                 GAsyncReadyCallback callback_ready,
-                 gpointer user_data)
-{
-    PkClientState *state;
-    g_autoptr(GError) error = NULL;
-
-    g_return_if_fail (PK_IS_CLIENT (client));
-    g_return_if_fail (callback_ready != NULL);
-    g_return_if_fail (cancellable == NULL || G_IS_CANCELLABLE (cancellable));
-    g_return_if_fail (package_ids != NULL);
-
-    /* save state */
-    state = pk_client_state_new (client, callback_ready, user_data, pk_client_purge_packages_async, PK_ROLE_ENUM_PURGE_PACKAGES, cancellable);
-    state->transaction_flags = transaction_flags;
-    state->allow_deps = allow_deps;
-    state->autoremove = autoremove;
-    state->package_ids = g_strdupv (package_ids);
-    state->progress_callback = progress_callback;
-    state->progress_user_data = progress_user_data;
-    state->progress = pk_progress_new ();
-
-    /* check not already cancelled */
-    if (cancellable != NULL &&
-        g_cancellable_set_error_if_cancelled (cancellable, &error)) {
-        pk_client_state_finish (state, error);
-        return;
-    }
-
-    /* identify */
-    pk_client_set_role (state, state->role);
-
-    /* get tid */
-    pk_control_get_tid_async (client->priv->control,
-                  cancellable,
-                  (GAsyncReadyCallback) pk_client_get_tid_cb,
-                  state);
-}
-
-/**
- * pk_client_refresh_cache_async:
+ * pk_client_refresh_cache_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @force: if we should aggressively drop caches
  * @cancellable: a #GCancellable or %NULL
@@ -3575,6 +3393,7 @@ pk_client_refresh_cache_async (PkClient *client, gboolean force, GCancellable *c
 			       PkProgressCallback progress_callback, gpointer progress_user_data,
 			       GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3585,13 +3404,10 @@ pk_client_refresh_cache_async (PkClient *client, gboolean force, GCancellable *c
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_refresh_cache_async, PK_ROLE_ENUM_REFRESH_CACHE, cancellable);
 	state->force = force;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3600,14 +3416,14 @@ pk_client_refresh_cache_async (PkClient *client, gboolean force, GCancellable *c
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_install_packages_async:
+ * pk_client_install_packages_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @transaction_flags: a transaction type bitfield
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
@@ -3626,6 +3442,7 @@ pk_client_install_packages_async (PkClient *client, PkBitfield transaction_flags
 				  PkProgressCallback progress_callback, gpointer progress_user_data,
 				  GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3638,13 +3455,10 @@ pk_client_install_packages_async (PkClient *client, PkBitfield transaction_flags
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_install_packages_async, PK_ROLE_ENUM_INSTALL_PACKAGES, cancellable);
 	state->transaction_flags = transaction_flags;
 	state->package_ids = g_strdupv (package_ids);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3653,14 +3467,14 @@ pk_client_install_packages_async (PkClient *client, PkBitfield transaction_flags
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_install_signature_async:
+ * pk_client_install_signature_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @type: the signature type, e.g. %PK_SIGTYPE_ENUM_GPG
  * @key_id: a key ID such as "0df23df"
@@ -3680,6 +3494,7 @@ pk_client_install_signature_async (PkClient *client, PkSigTypeEnum type, const g
 				   PkProgressCallback progress_callback, gpointer progress_user_data,
 				   GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3692,13 +3507,10 @@ pk_client_install_signature_async (PkClient *client, PkSigTypeEnum type, const g
 	state->type = type;
 	state->key_id = g_strdup (key_id);
 	state->package_id = g_strdup (package_id);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3707,14 +3519,14 @@ pk_client_install_signature_async (PkClient *client, PkSigTypeEnum type, const g
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_update_packages_async:
+ * pk_client_update_packages_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @transaction_flags: a transaction type bitfield
  * @package_ids: (array zero-terminated=1): a null terminated array of package_id structures such as "hal;0.0.1;i386;fedora"
@@ -3738,6 +3550,7 @@ pk_client_update_packages_async (PkClient *client,
 				 GAsyncReadyCallback callback_ready,
 				 gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3750,13 +3563,10 @@ pk_client_update_packages_async (PkClient *client,
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_update_packages_async, PK_ROLE_ENUM_UPDATE_PACKAGES, cancellable);
 	state->transaction_flags = transaction_flags;
 	state->package_ids = g_strdupv (package_ids);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3765,7 +3575,7 @@ pk_client_update_packages_async (PkClient *client,
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
@@ -3787,9 +3597,10 @@ pk_client_copy_native_finished_cb (GFile *file, GAsyncResult *res, gpointer user
 	}
 
 	/* no more copies pending? */
-	if (--state->refcount == 0) {
+	if (g_atomic_int_dec_and_test (&state->remaining_files_to_copy)) {
+		PkClientPrivate *client_priv = pk_client_get_instance_private (state->client);
 		/* now get tid and continue on our merry way */
-		pk_control_get_tid_async (state->client->priv->control,
+		pk_control_get_tid_async (client_priv->control,
 					  state->cancellable,
 					  (GAsyncReadyCallback) pk_client_get_tid_cb,
 					  g_object_ref (state));
@@ -3814,11 +3625,6 @@ pk_client_copy_non_native_then_get_tid (PkClientState *state)
 
 	/* save percentage */
 	ret = pk_progress_set_percentage (state->progress, -1);
-	if (state->progress_callback != NULL && ret) {
-		state->progress_callback (state->progress,
-					  PK_PROGRESS_TYPE_PERCENTAGE,
-					  state->progress_user_data);
-	}
 
 	/* copy each file that is non-native */
 	for (i = 0; state->files[i] != NULL; i++) {
@@ -3848,7 +3654,7 @@ pk_client_copy_non_native_then_get_tid (PkClientState *state)
 }
 
 /**
- * pk_client_install_files_async:
+ * pk_client_install_files_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @transaction_flags: a transaction type bitfield
  * @files: (array zero-terminated=1): a file such as "/home/hughsie/Desktop/hal-devel-0.10.0.rpm"
@@ -3873,6 +3679,7 @@ pk_client_install_files_async (PkClient *client,
 			       GAsyncReadyCallback callback_ready,
 			       gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	gboolean ret;
 	guint i;
@@ -3886,13 +3693,10 @@ pk_client_install_files_async (PkClient *client,
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_install_files_async, PK_ROLE_ENUM_INSTALL_FILES, cancellable);
 	state->transaction_flags = transaction_flags;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3912,13 +3716,13 @@ pk_client_install_files_async (PkClient *client,
 		ret = pk_client_is_file_native (state->files[i]);
 		/* on a FUSE mount (probably created by gvfs) and not readable by packagekitd */
 		if (!ret)
-			state->refcount++;
+			g_atomic_int_inc (&state->remaining_files_to_copy);
 	}
 
 	/* nothing to copy, common case */
-	if (state->refcount == 0) {
+	if (g_atomic_int_get (&state->remaining_files_to_copy) == 0) {
 		/* just get tid */
-		pk_control_get_tid_async (client->priv->control,
+		pk_control_get_tid_async (priv->control,
 					  cancellable,
 					  (GAsyncReadyCallback) pk_client_get_tid_cb,
 					  g_object_ref (state));
@@ -3930,7 +3734,7 @@ pk_client_install_files_async (PkClient *client,
 }
 
 /**
- * pk_client_accept_eula_async:
+ * pk_client_accept_eula_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @eula_id: the <literal>eula_id</literal> we are agreeing to
  * @cancellable: a #GCancellable or %NULL
@@ -3948,6 +3752,7 @@ pk_client_accept_eula_async (PkClient *client, const gchar *eula_id, GCancellabl
 			     PkProgressCallback progress_callback, gpointer progress_user_data,
 			     GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -3958,13 +3763,10 @@ pk_client_accept_eula_async (PkClient *client, const gchar *eula_id, GCancellabl
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_accept_eula_async, PK_ROLE_ENUM_ACCEPT_EULA, cancellable);
 	state->eula_id = g_strdup (eula_id);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -3973,14 +3775,14 @@ pk_client_accept_eula_async (PkClient *client, const gchar *eula_id, GCancellabl
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_get_repo_list_async:
+ * pk_client_get_repo_list_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @filters: a #PkBitfield such as %PK_FILTER_ENUM_DEVELOPMENT or %PK_FILTER_ENUM_NONE
  * @cancellable: a #GCancellable or %NULL
@@ -3998,6 +3800,7 @@ pk_client_get_repo_list_async (PkClient *client, PkBitfield filters, GCancellabl
 			       PkProgressCallback progress_callback, gpointer progress_user_data,
 			       GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -4008,13 +3811,10 @@ pk_client_get_repo_list_async (PkClient *client, PkBitfield filters, GCancellabl
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_repo_list_async, PK_ROLE_ENUM_GET_REPO_LIST, cancellable);
 	state->filters = filters;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -4023,14 +3823,14 @@ pk_client_get_repo_list_async (PkClient *client, PkBitfield filters, GCancellabl
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_repo_enable_async:
+ * pk_client_repo_enable_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @repo_id: a repo_id structure such as "livna-devel"
  * @enabled: if we should enable the repository
@@ -4049,6 +3849,7 @@ pk_client_repo_enable_async (PkClient *client, const gchar *repo_id, gboolean en
 			     PkProgressCallback progress_callback,
 			     gpointer progress_user_data, GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -4060,13 +3861,10 @@ pk_client_repo_enable_async (PkClient *client, const gchar *repo_id, gboolean en
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_repo_enable_async, PK_ROLE_ENUM_REPO_ENABLE, cancellable);
 	state->enabled = enabled;
 	state->repo_id = g_strdup (repo_id);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -4075,14 +3873,14 @@ pk_client_repo_enable_async (PkClient *client, const gchar *repo_id, gboolean en
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_repo_set_data_async:
+ * pk_client_repo_set_data_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @repo_id: a repo_id structure such as "livna-devel"
  * @parameter: the parameter to change
@@ -4103,6 +3901,7 @@ pk_client_repo_set_data_async (PkClient *client, const gchar *repo_id, const gch
 			       PkProgressCallback progress_callback,
 			       gpointer progress_user_data, GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -4115,13 +3914,10 @@ pk_client_repo_set_data_async (PkClient *client, const gchar *repo_id, const gch
 	state->repo_id = g_strdup (repo_id);
 	state->parameter = g_strdup (parameter);
 	state->value = g_strdup (value);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -4130,14 +3926,14 @@ pk_client_repo_set_data_async (PkClient *client, const gchar *repo_id, const gch
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_repo_remove_async:
+ * pk_client_repo_remove_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @transaction_flags: transaction flags
  * @repo_id: a repo_id structure such as "livna-devel"
@@ -4163,6 +3959,7 @@ pk_client_repo_remove_async (PkClient *client,
 			     GAsyncReadyCallback callback_ready,
 			     gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -4175,13 +3972,10 @@ pk_client_repo_remove_async (PkClient *client,
 	state->transaction_flags = transaction_flags;
 	state->repo_id = g_strdup (repo_id);
 	state->autoremove = autoremove;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -4190,14 +3984,14 @@ pk_client_repo_remove_async (PkClient *client,
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_upgrade_system_async:
+ * pk_client_upgrade_system_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @transaction_flags: a transaction type bitfield
  * @distro_id: a distro ID such as "fedora-14"
@@ -4224,6 +4018,7 @@ pk_client_upgrade_system_async (PkClient *client,
 				PkProgressCallback progress_callback, gpointer progress_user_data,
 				GAsyncReadyCallback callback_ready, gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -4236,13 +4031,10 @@ pk_client_upgrade_system_async (PkClient *client,
 	state->transaction_flags = transaction_flags;
 	state->distro_id = g_strdup (distro_id);
 	state->upgrade_kind = upgrade_kind;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -4251,14 +4043,14 @@ pk_client_upgrade_system_async (PkClient *client,
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
 }
 
 /**
- * pk_client_repair_system_async:
+ * pk_client_repair_system_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @transaction_flags: a transaction type bitfield
  * @cancellable: a #GCancellable or %NULL
@@ -4285,6 +4077,7 @@ pk_client_repair_system_async (PkClient *client,
 			       GAsyncReadyCallback callback_ready,
 			       gpointer user_data)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	g_autoptr(PkClientState) state = NULL;
 	g_autoptr(GError) error = NULL;
 
@@ -4295,9 +4088,7 @@ pk_client_repair_system_async (PkClient *client,
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_repair_system_async, PK_ROLE_ENUM_REPAIR_SYSTEM, cancellable);
 	state->transaction_flags = transaction_flags;
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 
 	/* check not already cancelled */
 	if (cancellable != NULL && g_cancellable_set_error_if_cancelled (cancellable, &error)) {
@@ -4309,7 +4100,7 @@ pk_client_repair_system_async (PkClient *client,
 	pk_client_set_role (state, state->role);
 
 	/* get tid */
-	pk_control_get_tid_async (client->priv->control,
+	pk_control_get_tid_async (priv->control,
 				  cancellable,
 				  (GAsyncReadyCallback) pk_client_get_tid_cb,
 				  g_steal_pointer (&state));
@@ -4339,7 +4130,7 @@ pk_client_adopt_get_proxy_cb (GObject *object,
 }
 
 /**
- * pk_client_adopt_async:
+ * pk_client_adopt_async: (finish-func pk_client_generic_finish):
  * @client: a valid #PkClient instance
  * @transaction_id: a transaction ID such as "/21_ebcbdaae_data"
  * @cancellable: a #GCancellable or %NULL
@@ -4371,9 +4162,7 @@ pk_client_adopt_async (PkClient *client,
 	/* save state */
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_adopt_async, PK_ROLE_ENUM_UNKNOWN, cancellable);
 	state->tid = g_strdup (transaction_id);
-	state->progress_callback = progress_callback;
-	state->progress_user_data = progress_user_data;
-	state->progress = pk_progress_new ();
+	state->progress = pk_progress_new_with_callback (progress_callback, progress_user_data);
 	state->results = pk_results_new ();
 	g_object_set (state->results,
 		      "role", state->role,
@@ -4381,8 +4170,7 @@ pk_client_adopt_async (PkClient *client,
 		      NULL);
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -4401,9 +4189,6 @@ pk_client_adopt_async (PkClient *client,
 				  state->cancellable,
 				  pk_client_adopt_get_proxy_cb,
 				  g_object_ref (state));
-
-	/* track state */
-	pk_client_state_add (client, state);
 }
 
 /**********************************************************************/
@@ -4431,39 +4216,6 @@ pk_client_get_progress_finish (PkClient *client, GAsyncResult *res, GError **err
 }
 
 /*
- * pk_client_get_progress_state_finish:
- * @state: a #PkClientState
- * @error: (transfer full)
- **/
-static void
-pk_client_get_progress_state_finish (PkClientState *state, GError *error)
-{
-	if (state->cancellable_id > 0) {
-		g_cancellable_disconnect (state->cancellable_client,
-					  state->cancellable_id);
-		state->cancellable_id = 0;
-	}
-	g_clear_object (&state->cancellable);
-	g_clear_object (&state->cancellable_client);
-
-	pk_client_state_unset_proxy (state);
-
-	if (state->proxy_props != NULL)
-		g_object_unref (G_OBJECT (state->proxy_props));
-
-	if (state->ret) {
-		g_task_return_pointer (state->res,
-		                       g_object_ref (state->progress),
-		                       g_object_unref);
-	} else {
-		g_task_return_error (state->res, g_steal_pointer (&error));
-	}
-
-	/* remove from list */
-	pk_client_state_remove (state->client, state);
-}
-
-/*
  * pk_client_get_progress_cb:
  **/
 static void
@@ -4476,7 +4228,7 @@ pk_client_get_progress_cb (GObject *source_object,
 
 	state->proxy = g_dbus_proxy_new_for_bus_finish (res, &error);
 	if (state->proxy == NULL) {
-		pk_client_get_progress_state_finish (state, g_steal_pointer (&error));
+		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
 
@@ -4484,7 +4236,7 @@ pk_client_get_progress_cb (GObject *source_object,
 	pk_client_proxy_connect (state);
 
 	state->ret = TRUE;
-	pk_client_get_progress_state_finish (state, NULL);
+	pk_client_state_finish (state, NULL);
 }
 
 /**
@@ -4517,10 +4269,10 @@ pk_client_get_progress_async (PkClient *client,
 	state = pk_client_state_new (client, callback_ready, user_data, pk_client_get_progress_async, PK_ROLE_ENUM_UNKNOWN, cancellable);
 	state->tid = g_strdup (transaction_id);
 	state->progress = pk_progress_new ();
+	state->querying_progress = TRUE;
 
 	/* check not already cancelled */
-	if (cancellable != NULL &&
-	    g_cancellable_set_error_if_cancelled (cancellable, &error)) {
+	if (g_cancellable_set_error_if_cancelled (cancellable, &error)) {
 		pk_client_state_finish (state, g_steal_pointer (&error));
 		return;
 	}
@@ -4538,9 +4290,6 @@ pk_client_get_progress_async (PkClient *client,
 				  state->cancellable,
 				  pk_client_get_progress_cb,
 				  g_object_ref (state));
-
-	/* track state */
-	pk_client_state_add (client, state);
 }
 
 /**********************************************************************/
@@ -4551,12 +4300,15 @@ pk_client_get_progress_async (PkClient *client,
 static gboolean
 pk_client_cancel_all_dbus_methods (PkClient *client)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
 	const PkClientState *state;
 	guint i;
-	GPtrArray *array;
+	g_autoptr(GPtrArray) array = NULL;
 
-	/* just cancel the call */
-	array = client->priv->calls;
+	/* just cancel the call; cancelling is synchronous so this should result
+	 * in pk_client_state_remove() being called, which will modify the array,
+	 * so take a copy of the array first */
+	array = g_ptr_array_new_from_array (priv->calls->pdata, priv->calls->len, NULL, NULL, NULL);
 	for (i = 0; i < array->len; i++) {
 		state = g_ptr_array_index (array, i);
 		if (state->proxy == NULL)
@@ -4581,14 +4333,16 @@ pk_client_cancel_all_dbus_methods (PkClient *client)
 void
 pk_client_set_locale (PkClient *client, const gchar *locale)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_if_fail (PK_IS_CLIENT (client));
 
-	if (g_strcmp0 (client->priv->locale, locale) == 0)
+	if (g_strcmp0 (priv->locale, locale) == 0)
 		return;
 
-	g_free (client->priv->locale);
-	client->priv->locale = g_strdup (locale);
-	g_object_notify (G_OBJECT (client), "locale");
+	g_free (priv->locale);
+	priv->locale = g_strdup (locale);
+	g_object_notify_by_pspec (G_OBJECT (client), obj_properties[PROP_LOCALE]);
 }
 
 /**
@@ -4604,8 +4358,11 @@ pk_client_set_locale (PkClient *client, const gchar *locale)
 const gchar *
 pk_client_get_locale (PkClient *client)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_val_if_fail (PK_IS_CLIENT (client), NULL);
-	return client->priv->locale;
+
+	return priv->locale;
 }
 
 /**
@@ -4622,13 +4379,15 @@ pk_client_get_locale (PkClient *client)
 void
 pk_client_set_background (PkClient *client, gboolean background)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_if_fail (PK_IS_CLIENT (client));
 
-	if (client->priv->background == background)
+	if (priv->background == background)
 		return;
 
-	client->priv->background = background;
-	g_object_notify (G_OBJECT (client), "background");
+	priv->background = background;
+	g_object_notify_by_pspec (G_OBJECT (client), obj_properties[PROP_BACKGROUND]);
 }
 
 /**
@@ -4644,8 +4403,11 @@ pk_client_set_background (PkClient *client, gboolean background)
 gboolean
 pk_client_get_background (PkClient *client)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_val_if_fail (PK_IS_CLIENT (client), FALSE);
-	return client->priv->background;
+
+	return priv->background;
 }
 
 /**
@@ -4661,13 +4423,15 @@ pk_client_get_background (PkClient *client)
 void
 pk_client_set_interactive (PkClient *client, gboolean interactive)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_if_fail (PK_IS_CLIENT (client));
 
-	if (client->priv->interactive == interactive)
+	if (priv->interactive == interactive)
 		return;
 
-	client->priv->interactive = interactive;
-	g_object_notify (G_OBJECT (client), "interactive");
+	priv->interactive = interactive;
+	g_object_notify_by_pspec (G_OBJECT (client), obj_properties[PROP_INTERACTIVE]);
 }
 
 /**
@@ -4683,8 +4447,11 @@ pk_client_set_interactive (PkClient *client, gboolean interactive)
 gboolean
 pk_client_get_interactive (PkClient *client)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_val_if_fail (PK_IS_CLIENT (client), FALSE);
-	return client->priv->interactive;
+
+	return priv->interactive;
 }
 
 /**
@@ -4700,8 +4467,11 @@ pk_client_get_interactive (PkClient *client)
 gboolean
 pk_client_get_idle (PkClient *client)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_val_if_fail (PK_IS_CLIENT (client), FALSE);
-	return client->priv->idle;
+
+	return (priv->calls->len == 0);
 }
 
 /**
@@ -4717,13 +4487,15 @@ pk_client_get_idle (PkClient *client)
 void
 pk_client_set_cache_age (PkClient *client, guint cache_age)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_if_fail (PK_IS_CLIENT (client));
 
-	if (client->priv->cache_age == cache_age)
+	if (priv->cache_age == cache_age)
 		return;
 
-	client->priv->cache_age = cache_age;
-	g_object_notify (G_OBJECT (client), "cache-age");
+	priv->cache_age = cache_age;
+	g_object_notify_by_pspec (G_OBJECT (client), obj_properties[PROP_CACHE_AGE]);
 }
 
 /**
@@ -4739,8 +4511,11 @@ pk_client_set_cache_age (PkClient *client, guint cache_age)
 guint
 pk_client_get_cache_age (PkClient *client)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_val_if_fail (PK_IS_CLIENT (client), FALSE);
-	return client->priv->cache_age;
+
+	return priv->cache_age;
 }
 
 /**
@@ -4756,13 +4531,15 @@ pk_client_get_cache_age (PkClient *client)
 void
 pk_client_set_details_with_deps_size (PkClient *client, gboolean details_with_deps_size)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_if_fail (PK_IS_CLIENT (client));
 
-	if (client->priv->details_with_deps_size == details_with_deps_size)
+	if (priv->details_with_deps_size == details_with_deps_size)
 		return;
 
-	client->priv->details_with_deps_size = details_with_deps_size;
-	g_object_notify (G_OBJECT (client), "details-with-deps-size");
+	priv->details_with_deps_size = details_with_deps_size;
+	g_object_notify_by_pspec (G_OBJECT (client), obj_properties[PROP_DETAILS_WITH_DEPS_SIZE]);
 }
 
 /**
@@ -4779,8 +4556,11 @@ pk_client_set_details_with_deps_size (PkClient *client, gboolean details_with_de
 gboolean
 pk_client_get_details_with_deps_size (PkClient *client)
 {
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
 	g_return_val_if_fail (PK_IS_CLIENT (client), FALSE);
-	return client->priv->details_with_deps_size;
+
+	return priv->details_with_deps_size;
 }
 
 /*
@@ -4789,8 +4569,8 @@ pk_client_get_details_with_deps_size (PkClient *client)
 static void
 pk_client_class_init (PkClientClass *klass)
 {
-	GParamSpec *pspec;
 	GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
 	object_class->finalize = pk_client_finalize;
 	object_class->get_property = pk_client_get_property;
 	object_class->set_property = pk_client_set_property;
@@ -4800,42 +4580,42 @@ pk_client_class_init (PkClientClass *klass)
 	 *
 	 * Since: 0.5.3
 	 */
-	pspec = g_param_spec_string ("locale", NULL, NULL,
+	obj_properties[PROP_LOCALE] =
+		g_param_spec_string ("locale", NULL, NULL,
 				     NULL,
 				     G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
-	g_object_class_install_property (object_class, PROP_LOCALE, pspec);
 
 	/**
 	 * PkClient:background:
 	 *
 	 * Since: 0.5.3
 	 */
-	pspec = g_param_spec_boolean ("background", NULL, NULL,
+	obj_properties[PROP_BACKGROUND] =
+		g_param_spec_boolean ("background", NULL, NULL,
 				      FALSE,
 				      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
-	g_object_class_install_property (object_class, PROP_BACKGROUND, pspec);
 
 	/**
 	 * PkClient:interactive:
 	 *
 	 * Since: 0.5.4
 	 */
-	pspec = g_param_spec_boolean ("interactive", NULL, NULL,
+	obj_properties[PROP_INTERACTIVE] =
+		g_param_spec_boolean ("interactive", NULL, NULL,
 				      TRUE,
 				      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
-	g_object_class_install_property (object_class, PROP_INTERACTIVE, pspec);
 
 	/**
 	 * PkClient:idle:
 	 *
+	 * Whether there are transactions in progress on this client or not
+	 *
 	 * Since: 0.5.4
 	 */
-	pspec = g_param_spec_boolean ("idle", NULL, "if there are no transactions in progress on this client",
+	obj_properties[PROP_IDLE] =
+		g_param_spec_boolean ("idle", NULL, NULL,
 				      TRUE,
 				      G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
-	g_object_class_install_property (object_class, PROP_IDLE, pspec);
-
-	g_type_class_add_private (klass, sizeof (PkClientPrivate));
 
 	/**
 	 * PkClient:cache-age:
@@ -4845,20 +4625,22 @@ pk_client_class_init (PkClientClass *klass)
 	 *
 	 * Since: 0.6.10
 	 */
-	pspec = g_param_spec_uint ("cache-age", NULL, NULL,
+	obj_properties[PROP_CACHE_AGE] =
+		g_param_spec_uint ("cache-age", NULL, NULL,
 				   0, G_MAXUINT, G_MAXUINT,
 				   G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
-	g_object_class_install_property (object_class, PROP_CACHE_AGE, pspec);
 
 	/**
 	 * PkClient:details-with-deps-size:
 	 *
 	 * Since: 1.2.7
 	 */
-	pspec = g_param_spec_boolean ("details-with-deps-size", NULL, NULL,
+	obj_properties[PROP_DETAILS_WITH_DEPS_SIZE] =
+		g_param_spec_boolean ("details-with-deps-size", NULL, NULL,
 				      FALSE,
 				      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
-	g_object_class_install_property (object_class, PROP_DETAILS_WITH_DEPS_SIZE, pspec);
+
+	g_object_class_install_properties (object_class, PROP_LAST, obj_properties);
 }
 
 /*
@@ -4867,19 +4649,20 @@ pk_client_class_init (PkClientClass *klass)
 static void
 pk_client_init (PkClient *client)
 {
-	client->priv = PK_CLIENT_GET_PRIVATE (client);
-	client->priv->calls = g_ptr_array_new ();
-	client->priv->background = FALSE;
-	client->priv->interactive = TRUE;
-	client->priv->idle = TRUE;
-	client->priv->cache_age = G_MAXUINT;
-	client->priv->details_with_deps_size = FALSE;
+	PkClientPrivate *priv = GET_PRIVATE(client);
+
+	client->priv = priv;
+	priv->calls = g_ptr_array_new_with_free_func ((GDestroyNotify) g_object_unref);
+	priv->background = FALSE;
+	priv->interactive = TRUE;
+	priv->cache_age = G_MAXUINT;
+	priv->details_with_deps_size = FALSE;
 
 	/* use a control object */
-	client->priv->control = pk_control_new ();
+	priv->control = pk_control_new ();
 
 	/* cache locale */
-	client->priv->locale = 	g_strdup (setlocale (LC_MESSAGES, NULL));
+	priv->locale = 	g_strdup (setlocale (LC_MESSAGES, NULL));
 }
 
 /*
@@ -4889,14 +4672,16 @@ static void
 pk_client_finalize (GObject *object)
 {
 	PkClient *client = PK_CLIENT (object);
-	PkClientPrivate *priv = client->priv;
+	PkClientPrivate *priv = GET_PRIVATE(client);
 
-	/* ensure we cancel any in-flight DBus calls */
+	/* ensure we cancel any in-flight D-Bus calls */
 	pk_client_cancel_all_dbus_methods (client);
 
-	g_free (client->priv->locale);
-	g_object_unref (priv->control);
-	g_ptr_array_unref (priv->calls);
+	g_clear_pointer (&priv->locale, g_free);
+	g_clear_object (&priv->control);
+
+	g_assert (priv->calls->len == 0);
+	g_clear_pointer (&priv->calls, g_ptr_array_unref);
 
 	G_OBJECT_CLASS (pk_client_parent_class)->finalize (object);
 }
