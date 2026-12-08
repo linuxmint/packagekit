@@ -1,3 +1,16 @@
+packagekit (1.3.4+mint1) adrien; urgency=medium
+
+  [ Clement Lefebvre ]
+  * Native source format
+
+  [ Thomas Reinhardt ]
+  * lib: Stop pk-debconf-helper using 100% CPU after installing updates
+
+  [ Matthias Klumpp ]
+  * lib: Close the remaining pk-debconf-helper busy loop
+
+ -- Clement Lefebvre <root@linuxmint.com>  Tue, 08 Dec 2026 10:35:37 +0000
+
 packagekit (1.3.4-3ubuntu1.2) resolute; urgency=medium
 
   [ Hector Cao ]
